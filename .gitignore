@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# PyInstaller 产物
+build/
+dist/
+*.manifest
+
+# 本机生成的配置和记录（每个人自己的数据，不进仓库）
+udp_config.json
+记录/
+_测试记录*/
+_bak.json
+*.tmp
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store
