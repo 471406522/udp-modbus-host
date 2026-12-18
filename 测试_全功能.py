@@ -1263,6 +1263,8 @@ def t54():
 def t55():
     bak = app.dash_items
     old_vals = list(app.chans["udp"]["vals"])
+    # 单位自己给全：t54 末尾 _apply_config 会按存盘配置重置通道，只跑 54、55 时不能指望它
+    app.chans["udp"].update({"names": ["横滚", "俯仰", "航向"], "units": ["°", "°", "°"]})
     base = {"kind": "attitude", "name": "姿态", "chan": "udp", "idx": 0, "p2": 1, "p3": 2,
             "rlo": -90, "rhi": 90, "plo": -90, "phi": 90, "hlo": 0, "hhi": 360}
 
@@ -1288,6 +1290,10 @@ def t55():
         app.dash_items = [dict(base, rinv=True, pinv=True)]
         cfg = app._collect_config()
         assert cfg["dash"][0]["rinv"] is True and cfg["dash"][0]["pinv"] is True, cfg["dash"][0]
+        # 渲染质量（high / std / fast）也要能存进配置
+        app.dash_items = [dict(base, q="fast")]
+        cfg = app._collect_config()
+        assert cfg["dash"][0].get("q") == "fast", cfg["dash"][0]
     finally:
         app.dash_items = bak
         app.chans["udp"]["vals"] = old_vals
@@ -2606,6 +2612,50 @@ def t51():
     app._save_config()          # 窗口销毁后再存一次，不能抛
     assert len(ERRS) == n_err
     return "窗口销毁后存盘安全返回"
+
+
+@case(74, "报警：静音连红字一起收掉，恢复后重新标红")
+def t74():
+    app._set_comm("udp")
+    pump(0.3)
+    rules()
+    field_names("A,B,C")
+    app._handle_packet(time.time(), ("127.0.0.1", 1), b"TCOE,60,20,30,S\r\n")
+    pump(0.3)
+    app.alarms[:] = [{"src": "udp", "name": "A", "lo": -100, "hi": 50}]
+    app._alarm_muted = False
+    app._alarm_repaint()
+    pump(0.4)
+    iid = "%s%d" % (uh.IID_PREFIX["udp"], 0)
+    tags = tuple(app.parse_tree.item(iid, "tags") or ())
+    assert "bad" in tags, tags
+    assert app._alarm_hot == 1, app._alarm_hot
+
+    app._alarm_toggle_mute()                 # 静音：响声和红字一起收
+    pump(0.4)
+    tags = tuple(app.parse_tree.item(iid, "tags") or ())
+    assert "bad" not in tags and "bad_odd" not in tags, tags
+    assert app._alarm_hot == 1, "静音只收显示，超限计数要留着：%r" % app._alarm_hot
+    lab = getattr(app, "alarm_state", None)
+    if lab is not None:
+        assert "已静音" in lab.cget("text"), lab.cget("text")
+    ft = (getattr(app, "parse_float", None) or {}).get("tree")
+    if ft is not None and ft.exists(iid):
+        assert "bad" not in tuple(ft.item(iid, "tags") or ()), ft.item(iid, "tags")
+
+    app._alarm_toggle_mute()                 # 恢复：重新标红
+    pump(0.4)
+    tags = tuple(app.parse_tree.item(iid, "tags") or ())
+    assert "bad" in tags, tags
+    if lab is not None:
+        assert "响铃中" in lab.cget("text"), lab.cget("text")
+
+    app.alarms[:] = []
+    app._alarm_muted = False
+    app._alarm_repaint()
+    pump(0.3)
+    assert app._alarm_hot == 0, app._alarm_hot
+    return "静音后红字收起（计数仍为 1），恢复后重新标红，清规则后计数归零"
 
 
 # ============================================================

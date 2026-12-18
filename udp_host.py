@@ -129,10 +129,27 @@ DASH_BTN_MODES = (("single", "点一次写"),
 DASH_LAMP_COLORS = (("绿", "#31c48d"), ("红", "#f4564a"), ("黄", "#e3a008"), ("蓝", "#2f81f7"))
 DASH_LAMP_COLOR = dict(DASH_LAMP_COLORS)
 DASH_W, DASH_H, DASH_GAP = 240, 264, 10
-DASH_SKY = "#24507a"          # 姿态模型的天空
-DASH_GND = "#4a3a24"          # 姿态模型的地面
+DASH_AIR_Q = (("high", "高清（3× 抗锯齿）"), ("std", "标准（2× 抗锯齿）"),
+              ("fast", "快速（无抗锯齿）"))
+DASH_AIR_SS = {"high": 3, "std": 2, "fast": 0}    # 超采样倍数，0 = 直接逐面画
+DASH_SKY_TOP = (0x15, 0x36, 0x57)     # 姿态模型的天空：天顶压暗、地平线附近提亮
+DASH_SKY_HOR = (0x35, 0x70, 0xa2)
+DASH_GND_HOR = (0x5c, 0x47, 0x2c)     # 地面：地平线附近暖一点，越远越深
+DASH_GND_BOT = (0x30, 0x25, 0x16)
 
-# 姿态模型里的 3D 飞机：dash_aircraft.py 里是低模顶点/面（纯数据），这里按光照预先算好 16 级颜色
+
+def _lerp_rgb(a, b, t):
+    """两个颜色之间按 t 插值（0~1），给渐变用"""
+    t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+    return (int(a[0] + (b[0] - a[0]) * t), int(a[1] + (b[1] - a[1]) * t),
+            int(a[2] + (b[2] - a[2]) * t))
+
+
+def _rgb_hex(rgb):
+    return "#%02x%02x%02x" % (min(255, max(0, rgb[0])), min(255, max(0, rgb[1])),
+                              min(255, max(0, rgb[2])))
+
+# 姿态模型里的 3D 飞机：dash_aircraft.py 里是低模顶点/面（纯数据），这里逐面算光照颜色
 try:
     import dash_aircraft as _air_mod
     DASH_AIR_V = _air_mod.VERTS
@@ -141,22 +158,17 @@ try:
 except Exception:                       # 模型文件缺失也不影响其它仪表
     DASH_AIR_V, DASH_AIR_F, DASH_AIR_M = (), (), None
 
+# 三种材质的基础色（材质号 → RGB）：逐面按光照算连续色，不再查色阶表，色带更顺
+AIR_RGB = ((0xe6, 0xec, 0xf2), (0xa8, 0xc2, 0xda), (0x2f, 0x4a, 0x63))
 
-def _air_shades(base, steps=16, lo=0.20, hi=1.02):
-    """把一个底色按亮度拆成若干档，画 3D 模型时直接查表，省得每个面都算一次 hex"""
-    r, g, b = int(base[1:3], 16), int(base[3:5], 16), int(base[5:7], 16)
-    out = []
-    for i in range(steps):
-        k = lo + (hi - lo) * i / (steps - 1)
-        out.append("#%02x%02x%02x" % (min(255, int(r * k)), min(255, int(g * k)),
-                                      min(255, int(b * k))))
-    return out
-
-
-AIR_SHADES = _air_shades("#e6ecf2")    # 机身：冷白，亮部压出层次
-AIR_SHADES_G = _air_shades("#a8c2da")  # 机翼/尾翼这些近水平的大平面：淡蓝
-AIR_SHADES_C = _air_shades("#2f4a63")  # 座舱玻璃 / 桨叶 / 轮胎：深蓝
-AIR_PALS = (AIR_SHADES, AIR_SHADES_G, AIR_SHADES_C)   # 材质号 → 色阶表
+# 姿态模型的可选抗锯齿：装了 Pillow 就用 3× 超采样渲染再缩回来（边缘没有毛刺、色阶连续）；
+# 没装照样能用，退回 Canvas 逐面画三角形，只是边缘略硬。
+try:
+    from PIL import Image as _PILImage, ImageDraw as _PILDraw
+    from PIL import ImageTk as _PILImageTk
+    _PIL_AIR = True
+except Exception:
+    _PIL_AIR = False
 
 
 def _air_face_normal(verts, f):
@@ -174,20 +186,35 @@ def _air_face_normal(verts, f):
     return (nx / nl, ny / nl, nz / nl)
 
 
-def _air_orient(verts, faces, mats=None):
-    """把封闭网格的绕向统一成「法向朝外」，返回 (面, 法向, 每个面的材质号)。
+def _air_handed_volume(verts, faces, idxs, flip):
+    """一组面的有向体积：闭合件算下来 > 0 就说明绕向朝外（朝里就整块翻过来）"""
+    tot = 0.0
+    for fi in idxs:
+        f = faces[fi]
+        p0 = verts[f[0]]
+        for k in range(1, len(f) - 1):
+            a, b, c = p0, verts[f[k]], verts[f[k + 1]]
+            if flip[fi]:
+                b, c = c, b
+            tot += (a[0] * (b[1] * c[2] - b[2] * c[1])
+                    - a[1] * (b[0] * c[2] - b[2] * c[0])
+                    + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.0
+    return tot
 
-    这一步是背面剔除的前提：先随便挑一个离重心最远的面当种子、按「远离重心」定朝向，
-    再沿共边关系一圈圈传下去（同一条边在两个面里的方向相反 = 绕向一致，相同就得翻）。
-    绕向统一之后，朝后的面直接不画，机翼就不会透过机身露出来（以前画家算法乱序的根源）。
+
+def _air_orient(verts, faces, mats=None):
+    """统一绕向，并标出每个面「能不能背面剔除」，返回 (面, 法向, 材质号, 可剔除)。
+
+    减面之后的模型不是一个整壳：43 个连通块里有一半是开边薄片（整流罩、天线、
+    起落架小件……），这些片没有「里外」之分，剔了就会在某些角度整块消失。
+    所以：
+      1. 每个连通块各自用「法向远离本块中心」定种子，再沿共边把绕向传开；
+      2. 封闭件（每条边正好两个面）再用有向体积兜底，整块反了就整块翻回来；
+      3. 只有封闭件允许背面剔除，开边薄片两个面都画（法向朝相机那侧打光）。
     """
     if not verts or not faces:
-        return (), (), ()
-    nv = len(verts)
-    gx = sum(v[0] for v in verts) / nv
-    gy = sum(v[1] for v in verts) / nv
-    gz = sum(v[2] for v in verts) / nv
-    # 边 → [(面号, 在这面里的方向)]
+        return (), (), (), ()
+    # 边 → 面
     edge = {}
     for fi, f in enumerate(faces):
         n = len(f)
@@ -195,48 +222,89 @@ def _air_orient(verts, faces, mats=None):
             a, b = f[k], f[(k + 1) % n]
             key = (a, b) if a < b else (b, a)
             edge.setdefault(key, []).append((fi, 1 if a < b else -1))
-    # 种子：离重心最远的面，法向朝外
-    fseed, fbest = 0, -1.0
-    for fi, f in enumerate(faces):
-        d = 0.0
-        for i in f:
-            v = verts[i]
-            d = max(d, (v[0] - gx) ** 2 + (v[1] - gy) ** 2 + (v[2] - gz) ** 2)
-        if d > fbest:
-            fbest, fseed = d, fi
-    flip = [None] * len(faces)
-    n0 = _air_face_normal(verts, faces[fseed])
-    c = [0.0, 0.0, 0.0]
-    for i in faces[fseed]:
-        for k in range(3):
-            c[k] += verts[i][k] / len(faces[fseed])
-    dot = n0[0] * (c[0] - gx) + n0[1] * (c[1] - gy) + n0[2] * (c[2] - gz)
-    flip[fseed] = dot < 0
-    stack = [fseed]
-    while stack:
-        fi = stack.pop()
-        f = faces[fi]
-        n = len(f)
-        for k in range(n):
-            a, b = f[k], f[(k + 1) % n]
-            key = (a, b) if a < b else (b, a)
-            for fj, d in edge.get(key, ()):
-                if fj == fi or flip[fj] is not None:
-                    continue
-                # 本面里这条边的方向（考虑自己是否已翻）
-                d_me = 1 if a < b else -1
-                if flip[fi]:
-                    d_me = -d_me
-                flip[fj] = (d_me == d)     # 方向相同 → 邻居也得翻
-                stack.append(fj)
-    for i in range(len(faces)):
-        if flip[i] is None:            # 没连上的孤立片：按「远离重心」自己定
-            f = faces[i]
-            nn = _air_face_normal(verts, f)
-            cc = [sum(verts[j][k] for j in f) / len(f) for k in range(3)]
-            flip[i] = (nn[0] * (cc[0] - gx) + nn[1] * (cc[1] - gy)
-                       + nn[2] * (cc[2] - gz)) < 0
-    out_f, out_n, flat = [], [], []
+    # 面邻接（共一条边就算连着）→ 连通块
+    adj = [[] for _ in faces]
+    for fs in edge.values():
+        for i in range(len(fs)):
+            for j in range(i + 1, len(fs)):
+                adj[fs[i][0]].append(fs[j][0])
+                adj[fs[j][0]].append(fs[i][0])
+    comp = [-1] * len(faces)
+    comps = []
+    for s in range(len(faces)):
+        if comp[s] != -1:
+            continue
+        ci = len(comps)
+        comp[s] = ci
+        members = [s]
+        stack = [s]
+        while stack:
+            fi = stack.pop()
+            for fj in adj[fi]:
+                if comp[fj] == -1:
+                    comp[fj] = ci
+                    members.append(fj)
+                    stack.append(fj)
+        comps.append(members)
+    # 块里有一条边不正好两个面 = 有开口，不能剔背面
+    closed = [True] * len(comps)
+    for fs in edge.values():
+        if len(fs) != 2:
+            for fi, _d in fs:
+                closed[comp[fi]] = False
+
+    flip = [False] * len(faces)
+    for ci, members in enumerate(comps):
+        # 本块自己的中心（各块离得远，用整机重心定朝向会错，比如尾轮、翼尖）
+        cx = cy = cz = 0.0
+        cnt = 0
+        for fi in members:
+            for vi in faces[fi]:
+                v = verts[vi]
+                cx += v[0]
+                cy += v[1]
+                cz += v[2]
+                cnt += 1
+        cx /= cnt
+        cy /= cnt
+        cz /= cnt
+        seed, best = members[0], -1.0
+        for fi in members:
+            d = 0.0
+            for vi in faces[fi]:
+                v = verts[vi]
+                d = max(d, (v[0] - cx) ** 2 + (v[1] - cy) ** 2 + (v[2] - cz) ** 2)
+            if d > best:
+                best, seed = d, fi
+        n0 = _air_face_normal(verts, faces[seed])
+        c0 = [sum(verts[i][k] for i in faces[seed]) / len(faces[seed])
+              for k in range(3)]
+        flip[seed] = (n0[0] * (c0[0] - cx) + n0[1] * (c0[1] - cy)
+                      + n0[2] * (c0[2] - cz)) < 0
+        done = {seed}
+        stack = [seed]
+        while stack:
+            fi = stack.pop()
+            f = faces[fi]
+            n = len(f)
+            for k in range(n):
+                a, b = f[k], f[(k + 1) % n]
+                key = (a, b) if a < b else (b, a)
+                for fj, d in edge.get(key, ()):
+                    if fj in done:
+                        continue
+                    d_me = 1 if a < b else -1
+                    if flip[fi]:
+                        d_me = -d_me
+                    flip[fj] = (d_me == d)      # 同一条边两边方向相同 → 邻居也得翻
+                    done.add(fj)
+                    stack.append(fj)
+        # 封闭件：绕向传下来之后整块体积为正才算朝外，为负就整块翻
+        if closed[ci] and _air_handed_volume(verts, faces, members, flip) < 0.0:
+            for fi in members:
+                flip[fi] = not flip[fi]
+
+    out_f, out_n, flat, cull = [], [], [], []
     for i, f in enumerate(faces):
         f2 = tuple(reversed(f)) if flip[i] else tuple(f)
         nn = _air_face_normal(verts, f2)
@@ -245,10 +313,11 @@ def _air_orient(verts, faces, mats=None):
         # 材质号 2 = 座舱/桨叶/轮胎这种「指定深色」；0 = 机身，顺便把近水平面判成 1（机翼用淡蓝）
         mt = mats[i] if mats else 0
         flat.append(mt if mt else (1 if abs(nn[1]) > 0.55 else 0))
-    return out_f, out_n, flat
+        cull.append(closed[comp[i]])
+    return out_f, out_n, flat, cull
 
 
-AIR_FACES, AIR_NORMALS, AIR_FLAT = _air_orient(DASH_AIR_V, DASH_AIR_F, DASH_AIR_M)
+AIR_FACES, AIR_NORMALS, AIR_FLAT, AIR_CULL = _air_orient(DASH_AIR_V, DASH_AIR_F, DASH_AIR_M)
 
 
 def _clip_rect(pts, x0, y0, x1, y1):
@@ -1264,16 +1333,46 @@ class App:
                       darkcolor=[("disabled", BG)],
                       troughcolor=[("disabled", BG), ("!disabled", BG)])
 
+    def _work_area(self):
+        """桌面可用区域 (x, y, 宽, 高)：已经扣掉任务栏。
+
+        窗口按客户区高度算尺寸，再加标题栏 / 边框才是外框，所以调用方按这个
+        区域再留 40~60 px 余量；拿不到就退回「屏幕高 - 48」。
+        """
+        try:
+            class _R(ctypes.Structure):
+                _fields_ = [("l", ctypes.c_long), ("t", ctypes.c_long),
+                            ("r", ctypes.c_long), ("b", ctypes.c_long)]
+            r = _R()
+            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0,
+                                                          ctypes.byref(r), 0):
+                w, h = r.r - r.l, r.b - r.t
+                if w > 400 and h > 300:
+                    return r.l, r.t, w, h
+        except Exception:
+            pass
+        return 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight() - 48
+
     def _fit_window(self):
-        """按内容实际需要设置窗口尺寸，避免右侧表格被裁掉"""
+        """按内容实际需要设置窗口尺寸；上限取桌面可用区域，别让底边钻到任务栏下面
+
+        最小尺寸也跟着可用区域走：1366×768、125% 缩放的 1080p 这类小屏，可用宽度
+        可能不到 1240，写死 minsize 会把窗口又顶出屏幕，所以这里取 min(常规值, 可用值)。
+        """
         self.root.update_idletasks()
-        w = min(max(1240, self.root.winfo_reqwidth() + 4),
-                self.root.winfo_screenwidth() - 40)
-        h = min(max(760, self.root.winfo_reqheight() + 2),
-                self.root.winfo_screenheight() - 40)
-        self.root.geometry("%dx%d+%d+%d" % (w, h,
-                                            max(0, (self.root.winfo_screenwidth() - w) // 2),
-                                            10))
+        ax, ay, aw, ah = self._work_area()
+        cap_w = max(720, aw - 24)
+        cap_h = max(360, ah - 64)
+        min_w = min(1240, cap_w)
+        min_h = min(720, cap_h)
+        try:
+            self.root.minsize(min_w, min_h)
+        except Exception:
+            pass
+        w = min(max(1240, self.root.winfo_reqwidth() + 4), cap_w)
+        h = min(max(700, self.root.winfo_reqheight() + 2), cap_h)
+        x = max(ax, ax + (aw - w) // 2)
+        self.root.geometry("%dx%d+%d+%d" % (w, h, x, ay + 8))
 
     # ==================== 顶栏 ====================
     def _ck_image(self, on):
@@ -4343,14 +4442,14 @@ class App:
     def _alarm_float(self):
         """报警：整表弹成悬浮窗，右上角带「关掉响声」"""
         def _extra(top):
-            b = ttk.Button(top, text="关掉响声", width=9,
+            b = ttk.Button(top, text="静音·去红", width=11,
                            command=self._alarm_toggle_mute)
             b.pack(side="right", padx=8, pady=4)
 
             def _sync():
                 try:
-                    b.configure(text="恢复响声" if getattr(self, "_alarm_muted", False)
-                                else "关掉响声")
+                    b.configure(text="恢复·标红" if getattr(self, "_alarm_muted", False)
+                                else "静音·去红")
                     top.after(400, _sync)
                 except Exception:
                     pass
@@ -4381,7 +4480,7 @@ class App:
         self.alarm_sound = tk.BooleanVar(master=self.root, value=True)
         ckbutton(brow, text="超限响铃", variable=self.alarm_sound,
                  command=self._alarm_sound_toggle).pack(side="left", padx=(16, 0))
-        self.alarm_mute_btn = ttk.Button(brow, text="关掉响声", width=10,
+        self.alarm_mute_btn = ttk.Button(brow, text="静音·去红", width=11,
                                         command=self._alarm_toggle_mute)
         self.alarm_mute_btn.pack(side="left", padx=(8, 0))
 
@@ -4414,7 +4513,7 @@ class App:
         self.alarm_tree = tree
         self.alarm_empty = _ui_empty(holder, "还没有报警项：点「添加」选数据项，填下限 / 上限")
 
-        tk.Label(tab, text="到上下限即报警：变红 + 响铃，可手动关响声",
+        tk.Label(tab, text="到上下限即报警：变红 + 响铃；「静音·去红」把响声和红字一起收掉",
                  bg=BG, fg=SUBTEXT, font=SMALL).pack(anchor="w", padx=11, pady=(0, 8))
         self._refresh_alarm_table()
 
@@ -4427,10 +4526,9 @@ class App:
         except Exception:
             return str(v)
 
-    @staticmethod
-    def _alarm_tags(bad, i):
-        """超限的行走红色，没超就维持原来的斑马纹"""
-        if bad:
+    def _alarm_tags(self, bad, i):
+        """超限的行走红色，没超就维持原来的斑马纹；点了「静音·去红」就连红字一起收掉"""
+        if bad and not getattr(self, "_alarm_muted", False):
             return ("bad_odd",) if i % 2 else ("bad",)
         return ("odd",) if i % 2 else ()
 
@@ -4564,7 +4662,7 @@ class App:
         if n <= 0:
             txt, fg = "无报警", SUBTEXT
         elif self._alarm_muted:
-            txt, fg = "%d 项超限 · 已静音" % n, WARN
+            txt, fg = "%d 项超限 · 已静音（不标红）" % n, WARN
         elif not self._alarm_sound_on:
             txt, fg = "%d 项超限 · 响铃已关" % n, WARN
         else:
@@ -4573,7 +4671,7 @@ class App:
             lab.configure(text=txt, fg=fg)
             btn = getattr(self, "alarm_mute_btn", None)
             if btn is not None:
-                btn.configure(text="恢复响声" if self._alarm_muted else "关掉响声")
+                btn.configure(text="恢复·标红" if self._alarm_muted else "静音·去红")
         except Exception:
             pass
 
@@ -4585,8 +4683,9 @@ class App:
         self._alarm_refresh_state()
 
     def _alarm_toggle_mute(self):
-        """手动关掉 / 恢复响声（报警本身还在，红色不会消失）"""
+        """一键静音 / 恢复：静音时连红字一起收掉，恢复时重新标红（报警本身照旧在判）"""
         self._alarm_muted = not self._alarm_muted
+        self._alarm_repaint()
         self._alarm_refresh_state()
 
     def _alarm_beep_worker(self):
@@ -4934,7 +5033,7 @@ class App:
                                       command=self.dash_canvas.yview)
         self.dash_vsb.pack(side="right", fill="y")
         self.dash_canvas.configure(yscrollcommand=self._dash_vsb_sync)
-        self.dash_canvas.bind("<Configure>", lambda e: self._dash_draw())
+        self.dash_canvas.bind("<Configure>", lambda e: self._dash_draw_soon())
         self.dash_canvas.bind("<Button-1>", self._dash_click)
         self.dash_canvas.bind("<Double-1>", self._dash_dbl)
         self.dash_canvas.bind("<Button-3>", self._dash_rclick)
@@ -5030,10 +5129,38 @@ class App:
             return 0.0
         return max(0.0, min(1.0, (v - lo) / (hi - lo)))
 
+    def _dash_draw_soon(self, delay=90):
+        """拖动窗口改大小会连发几十个 Configure，攒一下再画：每来一个就全量重画会卡成幻灯片"""
+        if getattr(self, "_closing", False):
+            return
+        job = getattr(self, "_dash_soon_job", None)
+        if job:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+        try:
+            self._dash_soon_job = self.root.after(delay, self._dash_draw_after_resize)
+        except Exception:
+            self._dash_soon_job = None
+
+    def _dash_draw_after_resize(self):
+        self._dash_soon_job = None
+        self._dash_draw()
+
     def _dash_draw(self):
         c = getattr(self, "dash_canvas", None)
         if c is None:
             return
+        if getattr(self, "_closing", False):      # 正在关窗，别再往画布塞东西
+            return
+        job = getattr(self, "_dash_soon_job", None)
+        if job:                                   # 已经要画了，把排队那次撤掉
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+            self._dash_soon_job = None
         try:
             yv = c.yview()
         except Exception:
@@ -5630,25 +5757,18 @@ class App:
         off = 0.0
         pcx, pcy = cx, cy
 
-        # 一行一行铺天空/地面，天然被方框裁掉，不会画到别的仪表上
+        # 一行一行铺天空/地面，天然被方框裁掉，不会画到别的仪表上；
+        # 每行按离地平线的远近插值一次颜色，做出「天顶暗 → 地平线亮 → 地面渐深」的竖向渐变
+        span_up = max(1.0, pcy - b0y)
+        span_dn = max(1.0, b1y - pcy)
         for yy in range(int(b0y), int(b1y) + 1):
-            if abs(nx) < 1e-6:
-                sL = ny * (yy - pcy)
-                fill = DASH_SKY if sL < 0 else DASH_GND
-                c.create_line(b0x, yy, b1x, yy, fill=fill)
-                continue
-            xh = pcx - ny * (yy - pcy) / nx
-            sL = nx * (b0x - pcx) + ny * (yy - pcy)
-            left = DASH_SKY if sL < 0 else DASH_GND
-            if xh <= b0x:
-                # 地平线这一行跑到框左边外了，整行都是左半边的颜色
-                c.create_line(b0x, yy, b1x, yy, fill=left)
-            elif xh >= b1x:
-                c.create_line(b0x, yy, b1x, yy, fill=left)
+            if yy < pcy:
+                col = _rgb_hex(_lerp_rgb(DASH_SKY_TOP, DASH_SKY_HOR,
+                                         (yy - b0y) / span_up))
             else:
-                c.create_line(b0x, yy, xh, yy, fill=left)
-                c.create_line(xh, yy, b1x, yy,
-                              fill=DASH_GND if sL < 0 else DASH_SKY)
+                col = _rgb_hex(_lerp_rgb(DASH_GND_HOR, DASH_GND_BOT,
+                                         (yy - pcy) / span_dn))
+            c.create_line(b0x, yy, b1x, yy, fill=col)
 
         def clip_line(px, py, dx, dy):
             """把过 (px,py)、方向 (dx,dy) 的直线裁进方框"""
@@ -5690,8 +5810,8 @@ class App:
         c.create_text(cx, b1y - 13, text="S", fill="#4d5c6d", font=TINY)
         c.create_text(b0x + 13, cy - 14, text="W", fill="#4d5c6d", font=TINY)
         # 3D 飞机（跟着三轴转）；模型文件缺失时退回老的平面飞机符号
-        if not self._dash_air(c, cx, cy, side * 0.30, roll, pitch, head,
-                             box=(b0x, b0y, b1x, b1y)):
+        if not self._dash_air(c, cx, cy, side * 0.352, roll, pitch, head,
+                              box=(b0x, b0y, b1x, b1y), q=it.get("q") or "high"):
             c.create_line(b0x + side * 0.12, cy, cx - 10, cy, fill=WARN, width=2)
             c.create_line(cx + 10, cy, b1x - side * 0.12, cy, fill=WARN, width=2)
             c.create_line(cx, cy - 6, cx, cy + 6, fill=WARN, width=2)
@@ -5710,8 +5830,11 @@ class App:
         if r_v is None and p_v is None:
             c.create_text(cx, cy, text="（还没绑横滚 / 俯仰项）", fill="#ffffff", font=TINY)
 
-    def _dash_air(self, c, cx, cy, half, roll, pitch, head, box=None):
+    def _dash_air(self, c, cx, cy, half, roll, pitch, head, box=None, q="high"):
         """把低模飞机按三轴转起来画到 Canvas 上：先转姿态，再用固定相机做正交投影。
+
+        q: 渲染质量 —— high 3× 超采样 / std 2× / fast 不用 Pillow，直接逐面画三角形。
+        （fast 也照样有渐变天地和逐面连续着色，只是边缘硬一点）
 
         模型坐标：+X 机头、+Y 机背、+Z 右翼。
         姿态就是三次旋转：横滚绕机身轴（右翼下沉为正）、俯仰绕翼展轴（抬头为正）、
@@ -5753,36 +5876,39 @@ class App:
         lx, ly, lz = -0.38, 0.78, 0.50                       # 光从左上前方打过来
         ln = math.sqrt(lx * lx + ly * ly + lz * lz) or 1.0
         lx, ly, lz = lx / ln, ly / ln, lz / ln
+        # 高光用「光 + 视线」的半角向量（Blinn-Phong）：机身上沿才会有一条细亮边
+        hx, hy, hz = lx + cd[0], ly + cd[1], lz + cd[2]
+        hn = math.sqrt(hx * hx + hy * hy + hz * hz) or 1.0
+        hx, hy, hz = hx / hn, hy / hn, hz / hn
         s = half * 2.0
-        nshade = len(AIR_SHADES)
         faces = []
         for k, f in enumerate(AIR_FACES):
             nx, ny, nz = rot(*AIR_NORMALS[k])
-            # 背面剔除：法向背着相机的面是从里面看见的，直接不画。
-            # 不剔的话，另一侧的机翼会透过机身冒出来，看着就是一坨交叉的碎片。
-            if nx * cd[0] + ny * cd[1] + nz * cd[2] <= 0.02:
+            facing = nx * cd[0] + ny * cd[1] + nz * cd[2]
+            # 背面剔除只对封闭件做：封闭壳的背面一定被正面挡住，剔了才不会透过机身看到另一侧机翼。
+            # 开边薄片（整流罩、天线、起落架小件）没有里外，剔了就会在某些角度整块消失，两个面都画。
+            if facing <= 0.02 and AIR_CULL[k]:
                 continue
+            if facing < 0.0:                  # 薄片翻到背面时把法向掉个头再打光，免得一片死黑
+                nx, ny, nz = -nx, -ny, -nz
+                facing = -facing
             d = nx * lx + ny * ly + nz * lz
-            if d < 0:
+            if d < 0.0:
                 d = 0.0
-            # 半球光 + 方向光：朝上的面亮、侧面的面中等、肚子暗
-            kk = 0.16 + 0.34 * max(0.0, ny) + 0.44 * d
-            pal = AIR_PALS[min(len(AIR_PALS) - 1, int(AIR_FLAT[k] or 0))]
-            col = pal[min(nshade - 1, max(0, int(kk * nshade)))]
-            depth = 0.0
+            # 半球环境光 + 方向光 + 一点高光：朝上的面亮、侧面中等、肚子暗
+            kk = 0.17 + 0.33 * max(0.0, ny) + 0.44 * d
+            spc = nx * hx + ny * hy + nz * hz
+            if spc > 0.0:
+                kk += 0.20 * (spc ** 28)
+            base = AIR_RGB[min(len(AIR_RGB) - 1, int(AIR_FLAT[k] or 0))]
+            rgb = (min(255, int(base[0] * kk)), min(255, int(base[1] * kk)),
+                   min(255, int(base[2] * kk)))
             pts = []
+            depth = 0.0
             for i in f:
                 q = proj(px[i])
                 depth += q[2]
                 pts.append((q[0], q[1]))
-            if box:
-                pts = _clip_rect(pts, *box)
-                if len(pts) < 3:
-                    continue
-            coords = []
-            for q in pts:
-                coords.append(q[0])
-                coords.append(q[1])
             # 投影后面积太小的面直接丢掉，不然小块零件在缩略图上就是一堆噪点
             area = 0.0
             n_pt = len(pts)
@@ -5792,11 +5918,74 @@ class App:
                 area += x1 * y2 - x2 * y1
             if abs(area) * 0.5 < 0.8:
                 continue
-            faces.append((depth / len(f), coords, col))
+            faces.append((depth / len(f), pts, rgb))
         faces.sort(key=lambda t: t[0])                        # 远的先画，近的压上去
-        for _, coords, col in faces:
+
+        # 渲染质量：高清 / 标准用 Pillow 超采样出图（斜边没有锯齿），快速直接逐面画三角形。
+        # 同一块仪表、同一姿态、同一尺寸的图直接复用上一帧，别每 400 ms 重新光栅化一遍
+        ss = DASH_AIR_SS.get(str(q or "high"), 3)
+        if box and _PIL_AIR and ss and not getattr(self, "_closing", False):
+            bkey = tuple(int(round(v)) for v in box)
+            key = (bkey, round(cx, 1), round(cy, 1), round(half, 1), ss,
+                   round(roll, 2), round(pitch, 2), round(head, 2))
+            cache = getattr(self, "_att_cache", None)
+            if cache is None:
+                cache = self._att_cache = {}
+            hit = cache.get(id(c))
+            if hit is not None and hit[0] == key:
+                c.create_image(bkey[0], bkey[1], image=hit[1], anchor="nw")
+                return True
+            try:
+                tkimg = self._dash_air_img(c, bkey, faces, ss)
+            except Exception:
+                tkimg = None                                  # 出图失败就退回逐面画三角形
+            if tkimg is not None:
+                cache[id(c)] = (key, tkimg)
+                c.create_image(bkey[0], bkey[1], image=tkimg, anchor="nw")
+                return True
+        cache = getattr(self, "_att_cache", None)
+        if cache is not None:
+            cache.pop(id(c), None)                            # 改回逐面画，旧图顺手扔掉
+
+        for _, pts, rgb in faces:
+            if box:
+                pts = _clip_rect(pts, *box)
+                if len(pts) < 3:
+                    continue
+            coords = []
+            for pt in pts:
+                coords.append(pt[0])
+                coords.append(pt[1])
+            col = _rgb_hex(rgb)
             c.create_polygon(coords, fill=col, outline=col)
         return True
+
+    def _dash_air_img(self, c, box, faces, ss=3):
+        """把算好的三角面画进一张 ss 倍大图再缩回 1×，返回 ImageTk.PhotoImage（失败返回 None）。
+
+        只画飞机本体，天地背景仍由 Canvas 逐行铺渐变；图片按方框大小生成，
+        超出的部分天然被裁掉，不用逐面做多边形裁剪。
+        """
+        x0, y0, x1, y1 = box
+        w = int(round(x1 - x0))
+        h = int(round(y1 - y0))
+        if w < 8 or h < 8:
+            return None
+        ss = max(1, int(ss))
+        # 大悬浮窗别硬上 3×：光栅图控制在 300 万像素以内，否则一帧几十 MB 会把界面拖死
+        while ss > 1 and (w * ss) * (h * ss) > 3000000:
+            ss -= 1
+        img = _PILImage.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
+        dr = _PILDraw.Draw(img)
+        for _, pts, rgb in faces:
+            if len(pts) < 3:
+                continue
+            poly = [((px - x0) * ss, (py - y0) * ss) for px, py in pts]
+            fill = rgb + (255,)
+            dr.polygon(poly, fill=fill, outline=fill)         # 带同色描边，消掉三角形之间的细缝
+        if ss > 1:
+            img = img.resize((w, h), _PILImage.LANCZOS)
+        return _PILImageTk.PhotoImage(img)
 
     # ---------- 选中 / 增删改 ----------
     def _dash_at(self, ex, ey):
@@ -6176,12 +6365,27 @@ class App:
         rec = {"item": it, "win": top, "canvas": cv}
         self.dash_floats.append(rec)
         self._dash_draw()                     # 本体那块让出位置
-        cv.bind("<Configure>", lambda e, r=rec: self._dash_float_draw(r))
+        cv.bind("<Configure>", lambda e, r=rec: self._dash_float_soon(r))
         cv.bind("<Button-1>", lambda e, r=rec: self._dash_float_click(e, r))
         cv.bind("<Double-1>", lambda e, r=rec: self._dash_float_dbl(r))
         cv.bind("<ButtonRelease-1>", lambda e, r=rec: self._dash_float_release(r))
         top.protocol("WM_DELETE_WINDOW", lambda r=rec: self._dash_float_close(r))
         self._dash_float_draw(rec)
+
+    def _dash_float_soon(self, rec):
+        """悬浮窗拖边改大小也是连发 Configure，同样攒一下再重画"""
+        if getattr(self, "_closing", False):
+            return
+        job = rec.get("resize_job")
+        if job:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+        try:
+            rec["resize_job"] = self.root.after(90, lambda r=rec: self._dash_float_draw(r))
+        except Exception:
+            rec["resize_job"] = None
 
     def _dash_float_draw(self, rec):
         cv = rec.get("canvas")
@@ -6190,6 +6394,15 @@ class App:
                 return
         except Exception:
             return
+        if getattr(self, "_closing", False):
+            return
+        job = rec.get("resize_job")               # 自己就是那次「攒着画」，别再留一个
+        if job:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+            rec["resize_job"] = None
         it = rec["item"]
         cv.delete("all")
         edits = getattr(self, "_dash_edits", None)
@@ -6245,6 +6458,12 @@ class App:
             pass
         try:
             self._dash_edits_free(rec.get("canvas"))
+        except Exception:
+            pass
+        try:                                  # 这块画布缓存的那张飞机图一起扔，别留着占内存
+            cache = getattr(self, "_att_cache", None)
+            if cache is not None:
+                cache.pop(id(rec.get("canvas")), None)
         except Exception:
             pass
         try:
@@ -6351,7 +6570,16 @@ class App:
         cb_rinv.pack(side="left", padx=(0, 16))
         cb_pinv = ckbutton(inv_row, text="俯仰取反", variable=pinv_var,
                            style="CKD.TCheckbutton")
-        cb_pinv.pack(side="left")
+        cb_pinv.pack(side="left", padx=(0, 16))
+        # 渲染质量：高清 / 标准用 Pillow 超采样（边缘更顺、占点 CPU），快速纯 Canvas
+        q0 = str(cur.get("q") or "high")
+        qname0 = next((n for c_, n in DASH_AIR_Q if c_ == q0), DASH_AIR_Q[0][1])
+        q_var = tk.StringVar(value=qname0)
+        q_lbl = tk.Label(inv_row, text="渲染", bg=BG, fg=SUBTEXT, font=SMALL)
+        q_lbl.pack(side="left")
+        q_box = ttk.Combobox(inv_row, textvariable=q_var, width=16, font=SMALL,
+                             state="readonly", values=[n for _c, n in DASH_AIR_Q])
+        q_box.pack(side="left", padx=(6, 0))
         att_extra = att_extra + (inv_row,)
 
         hint_lbl = tk.Label(body, text="", bg=BG, fg=SUBTEXT, font=TINY,
@@ -6687,7 +6915,9 @@ class App:
                     hhi = hlo + 1
                 item.update({"rlo": vmin, "rhi": vmax, "plo": plo, "phi": phi,
                              "hlo": hlo, "hhi": hhi,
-                             "rinv": bool(rinv_var.get()), "pinv": bool(pinv_var.get())})
+                             "rinv": bool(rinv_var.get()), "pinv": bool(pinv_var.get()),
+                             "q": next((c_ for c_, n in DASH_AIR_Q if n == q_var.get()),
+                                       "high")})
             # 按钮不再自己挂读线圈：老版本留下的那条（auto="dash"）顺手撤掉
             if kind == "btn" and isinstance(index, int) and 0 <= index < len(self.dash_items):
                 _old = self.dash_items[index]
@@ -6710,10 +6940,13 @@ class App:
             else:
                 self.dash_items.append(item)
                 self._dash_sel = len(self.dash_items) - 1
-            self._save_config()
-            self._dash_draw()
-            self._dash_snap_to(self._dash_sel)      # 新加的仪表自动滚进可视区
-            top.destroy()
+            # 重画这一步别把对话框卡在「已 grab 没销毁」的状态：出什么错都要把窗口收掉
+            try:
+                self._save_config()
+                self._dash_draw()
+                self._dash_snap_to(self._dash_sel)      # 新加的仪表自动滚进可视区
+            finally:
+                top.destroy()
 
         btns = tk.Frame(top, bg=BG)
         btns.pack(fill="x", padx=14, pady=(0, 12))
@@ -6733,6 +6966,8 @@ class App:
 
     def _dash_tick(self):
         self._dash_job = None
+        if getattr(self, "_closing", False):
+            return
         try:
             if (self.dash_items and hasattr(self, "tab_dash")
                     and self.notebook.select() == str(self.tab_dash)
@@ -6918,8 +7153,9 @@ class App:
         w = self.root.winfo_width()
         if w <= 1:
             w = max(1240, self.root.winfo_reqwidth() + 4)
-        avail = self.root.winfo_screenheight() - 40
-        h = min(max(760, left_need + overhead + 6), avail, 900)
+        ax, ay, aw, ah = self._work_area()
+        w = min(w, aw - 24)
+        h = min(max(700, left_need + overhead + 6), ah - 64, 900)
         self.root.geometry("%dx%d" % (w, h))
         self.root.after_idle(self._sync_left_scroll)
         self.root.after(600, self._sync_left_scroll)
@@ -9878,6 +10114,7 @@ class App:
                 self._save_config()
 
     def _on_close(self):
+        self._closing = True                # 先立个旗：刷新回调（tick / Configure）立刻停手
         try:
             self._alarm_stop.set()          # 先停响铃线程，别在退出时还「滴」一声
         except Exception:
