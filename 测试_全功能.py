@@ -1301,7 +1301,7 @@ def t55():
     return "不勾：30°/12°；勾横滚：-30°；勾俯仰：-12°；都勾：-30°/-12°，开关能存盘"
 
 
-@case(56, "解析结果按页分开：只列当前页的数据项，协议列写明来源，切页不串数")
+@case(56, "解析结果五路合成一张表：协议列标来源，切页不增减行")
 def t56():
     uh_app = app
     tree = uh_app.parse_tree
@@ -1329,43 +1329,42 @@ def t56():
     page("mt", ["温度"], ["℃"], ["24.6"])
     page("tcpc", ["电压"], ["V"], ["12.3"])
     page("udp", ["俯仰", "航向"], ["°", "°"], ["3.5", "35"])
-    pump(0.2)
+    pump(0.25)
 
+    # 一张表里五路都在：UDP 2 行 + TCP 客户端 1 + RTU 1 + TCP 1
     rows = rows_now()
-    assert len(rows) == 2, rows
-    assert [r[0] for r in rows] == ["UDP 报文", "UDP 报文"], rows
-    assert [r[2] for r in rows] == ["俯仰", "航向"], rows
-    assert [r[4] for r in rows] == ["3.5", "35"], rows
-    assert [r[3] for r in rows] == ["°", "°"], rows
+    assert len(rows) == 5, rows
+    by = {r[2]: r for r in rows}
+    assert by["俯仰"][0] == "UDP 报文" and by["俯仰"][4] == "3.5", by.get("俯仰")
+    assert by["航向"][0] == "UDP 报文" and by["航向"][4] == "35", by.get("航向")
+    assert by["电压"][0] == "TCP 客户端" and by["电压"][4] == "12.3", by.get("电压")
+    assert by["转速"][0] == "Modbus RTU" and by["转速"][4] == "1500", by.get("转速")
+    assert by["温度"][0] == "Modbus TCP" and by["温度"][4] == "24.6", by.get("温度")
+    # 行序按 CHAN_KEYS：udp → tcpc → mb → mt
+    assert [r[2] for r in rows] == ["俯仰", "航向", "电压", "转速", "温度"], rows
 
-    # 切到 TCP 客户端：表里只该有它自己那一行，UDP 的行不跟过来
-    uh_app._set_comm("tcpc")
-    pump(0.2)
-    rows = rows_now()
-    assert len(rows) == 1 and rows[0][0] == "TCP 客户端", rows
-    assert rows[0][2] == "电压" and rows[0][4] == "12.3", rows
+    # 切页只影响左栏参数，表里的行一行不多一行不少
+    for mode in ("tcpc", "mb", "mt", "udp"):
+        uh_app._set_comm(mode)
+        pump(0.2)
+        rows = rows_now()
+        assert len(rows) == 5, "切到 %s 后变成 %d 行：%r" % (mode, len(rows), rows)
+        by = {r[2]: r for r in rows}
+        assert by["俯仰"][4] == "3.5" and by["转速"][4] == "1500", (mode, by)
 
-    # RTU 页：只有 RTU 的行，不跟报文三页混
-    uh_app._set_comm("mb")
-    pump(0.2)
-    uh_app._set_chan_items("mb", ["转速"], ["rpm"])
-    rows = rows_now()
-    assert rows and all(r[0] == "Modbus RTU" for r in rows), rows
-    assert not any(r[0] in ("UDP 报文", "TCP 客户端", "TCP 服务端") for r in rows), rows
-
-    # 数值刷新只动当前值那一格，协议 / 名称 / 单位不动
+    # 数值刷新只动自己那一格，别的路的行不受影响
     uh_app.chans["mb"]["rowts"] = [0.0] * len(uh_app.chans["mb"]["names"])
     uh_app._apply_values("mb", ["1800"] + ["—"] * (len(uh_app.chans["mb"]["names"]) - 1))
     vals = tree.item("m0", "values")
     assert vals[0] == "Modbus RTU" and vals[4] == "1800", vals
+    assert tree.item("u0", "values")[4] == "3.5", tree.item("u0", "values")
+    assert tree.item("c0", "values")[4] == "12.3", tree.item("c0", "values")
 
-    # 改单位只换单位列，协议列不丢
-    uh_app._set_comm("mt")
-    pump(0.2)
+    # 改单位只换单位列，协议列和别的路的行不丢
     uh_app._set_chan_items("mt", ["温度"], ["K"])
     rows = rows_now()
-    if rows:
-        assert rows[0][0] == "Modbus TCP" and rows[0][3] == "K", rows[0]
+    assert len(rows) == 5, rows
+    assert {r[2]: r for r in rows}["温度"][3] == "K"
     uh_app._set_chan_items("mt", ["温度"], ["℃"])
 
     # 五路各一条状态胶囊（TCP 客户端 / 服务端不再跟 UDP 挤一个）
@@ -1377,15 +1376,10 @@ def t56():
     # 点行能认出是哪一路的哪一项
     assert uh_app._iid_index("m0") == uh_app.view_map[("mb", 0)]
     assert uh_app._iid_index("t0") == uh_app.view_map[("mt", 0)]
-    uh_app._set_comm("tcpc")
-    pump(0.15)
     assert uh_app._iid_index("c0") == uh_app.view_map[("tcpc", 0)]
     assert uh_app._iid_index("") is None and uh_app._iid_index("x9") is None
 
-    uh_app._set_comm("udp")
-    pump(0.15)
-    rows = rows_now()
-    return "每页各看各的：UDP 页 2 行 / TCP 客户端 1 行 / RTU 1 行，五条协议胶囊都在"
+    return "五路合表 5 行（UDP 2 / TCP 客户端 1 / RTU 1 / TCP 1），切页行数不变，数值各更各的"
 
 
 @case(57, "解析结果悬浮窗（独立窗口，主窗缩放 / 最小化都不影响，数值同一拍跟着跳）")
@@ -1409,13 +1403,16 @@ def t57():
 
     rows_f = [f["tree"].item(k, "values") for k in f["tree"].get_children()]
     rows_m = [app.parse_tree.item(k, "values") for k in app.parse_tree.get_children()]
-    assert rows_f == rows_m and len(rows_f) == 2, (rows_f, rows_m)   # 悬浮窗也只显示当前页
+    assert rows_f == rows_m and len(rows_f) >= 3, (rows_f, rows_m)   # 五路合表，悬浮窗同一份行
+    by = {r[2]: r for r in rows_f}
+    assert by["俯仰"][4] == "1" and by["转速"][4] == "1500" and by["温度"][4] == "25", rows_f
 
-    # 切到 RTU 页：主表和悬浮窗一起换成 RTU 的行
+    # 切到 RTU 页：表是合表，行不跟着换（只有左栏参数变）
     app._set_comm("mb")
     pump(0.25)
     rows_f = [f["tree"].item(k, "values") for k in f["tree"].get_children()]
-    assert len(rows_f) == 1 and rows_f[0][0] == "Modbus RTU", rows_f
+    assert len(rows_f) >= 3, rows_f
+    assert {r[2]: r for r in rows_f}["转速"][0] == "Modbus RTU", rows_f
 
     # 主窗缩放：悬浮窗几何一点不动
     geo0 = f["win"].geometry()
@@ -2656,6 +2653,72 @@ def t74():
     pump(0.3)
     assert app._alarm_hot == 0, app._alarm_hot
     return "静音后红字收起（计数仍为 1），恢复后重新标红，清规则后计数归零"
+
+
+@case(75, "删光报文轮询表后，解析结果不再留着老行")
+def t75():
+    app._set_comm("mb")
+    pump(0.3)
+    keep = list(app.mb_items)
+    app.mb_items[:] = [{"frame": "01 03 00 00 00 08", "kind": "u16", "scale": "1", "bias": "0",
+                        "names": "", "units": "", "poll": "200", "on": True, "ch": "rtu"}]
+    app._refresh_mb_summary()
+    pump(0.3)
+    assert app.chans["mb"]["names"][:2] == ["R0", "R1"], app.chans["mb"]["names"]
+    pfx = uh.IID_PREFIX["mb"]
+    rows = [i for i in app.parse_tree.get_children() if str(i).startswith(pfx)]
+    assert len(rows) == 8, "01 03 00 00 00 08 应摆出 8 行：%d" % len(rows)
+
+    app.mb_items[:] = []
+    app._after_mb_items_changed()
+    pump(0.3)
+    assert not app.chans["mb"]["names"] and not app.chans["mt"]["names"], (
+        app.chans["mb"]["names"], app.chans["mt"]["names"])
+    rows = [i for i in app.parse_tree.get_children() if str(i).startswith(pfx)]
+    assert not rows, "删光报文后解析结果还留着行：%r" % (rows,)
+
+    app.mb_items[:] = keep
+    app._after_mb_items_changed()
+    pump(0.2)
+    return "加一条报文摆出 8 行 R0–R7；删光后行与 names 一起清空，恢复后按老表重摆"
+
+
+@case(76, "R+T 报文两路各摆一套数据项，协议胶囊超宽自动折行")
+def t76():
+    app._set_comm("mb")
+    keep = list(app.mb_items)
+    app.mb_items[:] = [{"frame": "01 03 00 00 00 04", "kind": "u16", "scale": "1", "bias": "0",
+                        "names": "", "units": "", "poll": "200", "on": True, "ch": "both"}]
+    app._after_mb_items_changed()
+    pump(0.3)
+    assert app.chans["mb"]["names"] == ["R0", "R1", "R2", "R3"], app.chans["mb"]["names"]
+    assert app.chans["mt"]["names"] == ["R0", "R1", "R2", "R3"], app.chans["mt"]["names"]
+
+    nb = app.notebook
+    for tid in nb.tabs():
+        if "解析" in nb.tab(tid, "text"):
+            nb.select(tid)
+    geo = app.root.geometry()
+    app.root.geometry("1000x780")
+    pump(0.5)
+    par = app.pane_state["udp"]._chip.master.winfo_width()
+    assert par > 200, "解析结果页没显示出来：行宽 %d" % par
+    rows = set()
+    for src in uh.CHAN_KEYS:
+        c = app.pane_state[src]._chip
+        assert c.winfo_ismapped(), "%s 胶囊没显示" % src
+        rows.add(int(c.grid_info()["row"]))
+        assert c.winfo_x() >= 0 and c.winfo_x() + c.winfo_width() <= par + 1, (
+            src, c.winfo_x(), c.winfo_width(), par)
+    assert len(rows) >= 2, "1000 宽应折行，实际只有 %d 行" % len(rows)
+    app.root.geometry(geo)
+    app._resize_to_fit()
+    pump(0.3)
+
+    app.mb_items[:] = keep
+    app._after_mb_items_changed()
+    pump(0.2)
+    return "R+T 报文在 RTU / TCP 两路各摆 4 项；窄窗下胶囊折成 %d 行，五个都在可视区" % len(rows)
 
 
 # ============================================================

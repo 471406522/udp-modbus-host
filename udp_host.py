@@ -340,7 +340,7 @@ def _clip_rect(pts, x0, y0, x1, y1):
     return pts
 IID_PREFIX = {"udp": "u", "tcpc": "c", "tcps": "s", "mb": "m", "mt": "t"}   # 表格行号前缀，避免各页撞号
 # 解析结果表的默认列宽：拖表头分隔线可改，右键表头恢复成这一套
-DEFAULT_PARSE_COLS = {"proto": 96, "idx": 40, "name": 240, "unit": 80, "value": 170}
+DEFAULT_PARSE_COLS = {"proto": 150, "idx": 40, "name": 240, "unit": 80, "value": 170}
 # 多久没收到报文就把该路数值退回「—」（没数据就别留着旧值冒充实时值）
 STALE_UDP_S = 5.0        # UDP：设备可能几秒才发一帧，给宽一点
 STALE_MB_S = 2.5         # Modbus RTU / TCP：轮询周期短，超过 3 个周期没结果就算断了
@@ -2137,7 +2137,7 @@ class App:
         self.mb_tree = ttk.Treeview(holder, columns=("on", "ch", "frame", "desc", "poll"),
                                     show="headings", height=6, style="MB.Treeview")
         for c, t, w, a, sst, mn in (("on", "开", 30, "center", False, 30),
-                                    ("ch", "路", 34, "center", False, 34),
+                                    ("ch", "路", 46, "center", False, 46),
                                     ("frame", "请求报文（HEX）", 170, "w", True, 150),
                                     ("desc", "项", 40, "center", False, 40),
                                     ("poll", "周期ms", 62, "center", False, 62)):
@@ -2324,10 +2324,10 @@ class App:
 
         # 两路都先按报文表把数据项摆进解析结果（值显示 —），跑没跑都摆：
         # 这样「表里有几项」一眼看得到，不用等回包
+        # 注意：表被删空时也要照常下发空表，否则删光报文后解析结果还留着老行
         for src, tr in (("mb", "rtu"), ("mt", "tcp")):
             n2, u2 = self._mb_layout(tr)
-            if n2:
-                self._set_chan_items(src, n2, u2)
+            self._set_chan_items(src, n2, u2)
 
     def _mb_selected(self):
         if not hasattr(self, "mb_tree"):
@@ -3809,12 +3809,23 @@ class App:
 
     # ---------- 解析结果 ----------
     def _parse_chips(self, parent):
-        """五路协议的小胶囊（色条 + 名称 + 状态），点一下就切到那一页；主界面和悬浮窗各一套"""
+        """五路协议的小胶囊（色条 + 名称 + 状态），点一下就切到那一页；主界面和悬浮窗各一套
+
+        一行放不下就自动折行：DIP 缩放大的机器上五个胶囊会超宽，
+        原来按 pack 排会把最后一个（Modbus TCP）挤出可视区，只能靠左栏下拉框切页。
+        """
         out = {}
+        chips = []
+        # 胶囊单独放一个内层框：外层还要 pack 别的控件（悬浮窗那排按钮），
+        # 同一个容器里 pack 和 grid 不能混用
+        try:
+            strip = tk.Frame(parent, bg=parent.cget("bg"))
+        except Exception:
+            strip = tk.Frame(parent, bg=PANEL)
+        strip.pack(fill="x")
         for src in CHAN_KEYS:
-            chip = tk.Frame(parent, bg=PANEL2, highlightthickness=1,
+            chip = tk.Frame(strip, bg=PANEL2, highlightthickness=1,
                             highlightbackground=BORDER, cursor="hand2")
-            chip.pack(side="left", padx=(0, 5))
             mark = tk.Frame(chip, bg=CHAN_COLOR[src], width=3, height=12)
             mark.pack(side="left")
             mark.pack_propagate(False)
@@ -3829,6 +3840,30 @@ class App:
             st._chip = chip                  # 当前这一页高亮一下，免得看错页
             st._name = name
             out[src] = st
+            chips.append(chip)
+
+        def _reflow(_event=None):
+            try:
+                avail = max(1, strip.winfo_width())
+            except Exception:
+                return
+            row = col = 0
+            used = 0
+            for c in chips:
+                try:
+                    cw = c.winfo_reqwidth() + 5
+                except Exception:
+                    cw = 120
+                if used and used + cw > avail:      # 这一行放不下：换行
+                    row += 1
+                    col = 0
+                    used = 0
+                c.grid(row=row, column=col, sticky="w", padx=(0, 5), pady=1)
+                col += 1
+                used += cw
+
+        strip.bind("<Configure>", _reflow, add="+")
+        strip.after_idle(_reflow)
         return out
 
     def _parse_table(self, parent, on_click):
@@ -3844,7 +3879,7 @@ class App:
         box.columnconfigure(0, weight=1)
         tree = ttk.Treeview(box, columns=cols, show="headings", height=14,
                             selectmode="browse")
-        for c, t, w, a, stretch, mn in (("proto", "协议", DEFAULT_PARSE_COLS["proto"], "center", False, 72),
+        for c, t, w, a, stretch, mn in (("proto", "协议", DEFAULT_PARSE_COLS["proto"], "center", False, 110),
                                         ("idx", "#", DEFAULT_PARSE_COLS["idx"], "center", False, 28),
                                         ("name", "数据", DEFAULT_PARSE_COLS["name"], "center", False, 90),
                                         ("unit", "单位", DEFAULT_PARSE_COLS["unit"], "center", False, 42),
@@ -4083,11 +4118,8 @@ class App:
         tree = f["tree"]
         try:
             tree.delete(*tree.get_children())
-            cur = self._cur_chan_key()
             for it in self.view:
                 src, i = it["src"], it["i"]
-                if src != cur:
-                    continue
                 ch = self.chans[src]
                 v = ch["vals"][i] if i < len(ch["vals"]) else "—"
                 tree.insert("", "end", iid="%s%d" % (IID_PREFIX[src], i),
@@ -4140,23 +4172,20 @@ class App:
         return list(tree.item(iid, "values"))
 
     def _rebuild_view(self):
-        """解析结果：只列当前这一页的数据项（每页各看各的），协议列写本页名字
+        """解析结果：五路的数据项合成一张表全列出来，用「协议」列区分来源
 
-        self.view 里仍然留着五路的全部数据项（导出 CSV / 复制数值 / 曲线要跨页用），
-        只是别的页的行不进这张表 —— 切过去再建。
+        各页收各页的，但不再按页裁剪 —— 同一条 R+T 报文两路都有项，
+        以前要切页才看得到另一路，看着像少了一半。
         """
         tree = self.parse_tree
         tree.delete(*tree.get_children())
         items = []
-        cur = self._cur_chan_key()
         for src in CHAN_KEYS:
             ch = self.chans[src]
+            vals = ch["vals"]
             for i, nm in enumerate(ch["names"]):
                 unit = ch["units"][i] if i < len(ch["units"]) else ""
                 items.append({"src": src, "i": i, "name": nm, "unit": unit})
-                if src != cur:
-                    continue
-                vals = ch["vals"]
                 v = vals[i] if i < len(vals) else "—"
                 tree.insert("", "end", iid="%s%d" % (IID_PREFIX[src], i),
                             values=(self._chan_title(src), i + 1, nm, unit, v),
@@ -4767,10 +4796,7 @@ class App:
             it.update(self.alarms[index])
 
         labels, opts = [], []
-        _cur = self._cur_chan_key()      # 只列「解析结果」这一页真在显示的数据项
-        for x in self.view:
-            if x["src"] != _cur:
-                continue
+        for x in self.view:                 # 解析结果现在是五路合成一张表，报警项也全列
             u = (" (%s)" % x["unit"]) if x.get("unit") else ""
             labels.append("%s · %s%s" % (CHAN_PICK.get(x["src"], x["src"]),
                                          x["name"], u))
