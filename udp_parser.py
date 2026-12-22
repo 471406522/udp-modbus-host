@@ -342,3 +342,247 @@ def field_names(count: int, user_names: Sequence[str] | None = None) -> List[str
 def parse_names(text: str) -> List[str]:
     """把用户输入的字段名拆开：支持中英文逗号、分号、空格、竖线分隔"""
     return [x for x in re.split(r"[,，;；|\s]+", text or "") if x]
+
+
+# ------------------------------ NMEA 0183 ------------------------------
+# 每条语句一张表：字段按逗号位置排，(名称, 单位, 类型)；类型见下面 _nmea_cell
+#   t 文本 / n 数值原样 / lat 纬度 / lon 经度 / ns N-S / ew E-W / q 定位质量
+#   sat 卫星数 / satlist 3~14 号字段里的 PRN 合起来 / skip 不要这一格
+NMEA_QUALITY = {
+    "0": "无效", "1": "单点定位", "2": "差分定位", "3": "PPS 定位",
+    "4": "RTK 固定解", "5": "RTK 浮动解", "6": "航位推算",
+    "7": "手动输入", "8": "模拟定位",
+}
+NMEA_STATUS = {"A": "有效", "V": "无效"}
+
+_NMEA_TABLE = {
+    "GGA": [("UTC 时间", "", "utc"), ("纬度", "°", "lat"), ("", "", "ns"),
+            ("经度", "°", "lon"), ("", "", "ew"), ("定位质量", "", "q"),
+            ("卫星数", "颗", "sat"), ("HDOP", "", "n"), ("海拔", "m", "n"),
+            ("", "", "skip"), ("大地水准面差距", "m", "n"), ("", "", "skip"),
+            ("差分龄期", "s", "n"), ("差分站", "", "t")],
+    "RMC": [("UTC 时间", "", "utc"), ("定位状态", "", "st"),
+            ("纬度", "°", "lat"), ("", "", "ns"), ("经度", "°", "lon"),
+            ("", "", "ew"), ("对地速度", "kn", "n"), ("对地航向", "°", "n"),
+            ("日期", "", "date"), ("磁偏角", "°", "n"), ("磁偏角方向", "", "t"),
+            ("定位模式", "", "t")],
+    "VTG": [("真航向", "°", "n"), ("", "", "skip"), ("磁航向", "°", "n"),
+            ("", "", "skip"), ("速度", "kn", "n"), ("", "", "skip"),
+            ("速度", "km/h", "n"), ("", "", "skip")],
+    "GLL": [("纬度", "°", "lat"), ("", "", "ns"), ("经度", "°", "lon"),
+            ("", "", "ew"), ("UTC 时间", "", "utc"), ("定位状态", "", "st"),
+            ("定位模式", "", "t")],
+    "GSA": [("定位模式", "", "t"), ("定位类型", "", "t"),
+            ("参与定位卫星", "", "satlist"),
+            ("PDOP", "", "n"), ("HDOP", "", "n"), ("VDOP", "", "n")],
+    "GSV": [("语句总数", "", "n"), ("本句序号", "", "n"), ("可视卫星数", "颗", "n")],
+    "ZDA": [("UTC 时间", "", "utc"), ("日", "日", "n"), ("月", "月", "n"),
+            ("年", "年", "n"), ("", "", "skip"), ("", "", "skip")],
+    "HDT": [("真航向", "°", "n"), ("", "", "skip")],
+    "THS": [("真航向", "°", "n"), ("", "", "skip")],
+    "HDG": [("航向", "°", "n"), ("磁偏差", "°", "n"), ("偏角方向", "", "t"),
+            ("磁航向", "°", "n")],
+    "HPR": [("航向", "°", "n"), ("俯仰", "°", "n"), ("横滚", "°", "n"),
+            ("姿态状态", "", "t")],
+    "MWV": [("风向角", "°", "n"), ("参考基准", "", "t"), ("风速", "", "n"),
+            ("风速单位", "", "t"), ("状态", "", "t")],
+    "DBT": [("水深", "ft", "n"), ("", "", "skip"), ("水深", "m", "n"),
+            ("", "", "skip"), ("水深", "fathom", "n")],
+    "DPT": [("水深", "m", "n"), ("换能器偏移", "m", "n"), ("最大量程", "m", "n")],
+    "VHW": [("航向", "°T", "n"), ("", "", "skip"), ("航向", "°M", "n"),
+            ("", "", "skip"), ("速度", "kn", "n"), ("", "", "skip"),
+            ("速度", "km/h", "n")],
+    "GNS": [("UTC 时间", "", "utc"), ("纬度", "°", "lat"), ("", "", "ns"),
+            ("经度", "°", "lon"), ("", "", "ew"), ("定位模式", "", "t"),
+            ("卫星数", "颗", "sat"), ("HDOP", "", "n"), ("海拔", "m", "n")],
+}
+
+
+def _nmea_deg(v: str, hemi: str) -> str:
+    """ddmm.mmmm / dddmm.mmmm → 十进制度（半球加在名称里，这里只出数字）"""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return v
+    deg = int(f // 100)
+    minutes = f - deg * 100
+    return "%.7f" % (deg + minutes / 60.0)
+
+
+def _nmea_time(v: str) -> str:
+    """UTC 的 hhmmss.ss（如 080234.60）→ 08:02:34.60；认不出来就原样返回"""
+    s = str(v or "").strip()
+    head, _dot, frac = s.partition(".")
+    if len(head) not in (4, 6) or not head.isdigit():
+        return v
+    out = "%s:%s:%s" % (head[0:2], head[2:4], head[4:6] if len(head) == 6 else "00")
+    return out + ("." + frac if frac else "")
+
+
+def _nmea_date(v: str) -> str:
+    """RMC 的 ddmmyy（如 191226）→ 2026-12-19；认不出来就原样返回
+
+    yy 小于 80 按 20xx 算、否则 19xx（卫星惯用两位年）。
+    """
+    s = str(v or "").strip()
+    if not s.isdigit() or len(s) not in (6, 8):
+        return v
+    if len(s) == 6:
+        dd, mm, yy = s[0:2], s[2:4], s[4:6]
+        year = 2000 + int(yy) if int(yy) < 80 else 1900 + int(yy)
+    else:
+        dd, mm, yy = s[0:2], s[2:4], s[4:8]
+        year = int(yy)
+    day, mon = int(dd), int(mm)
+    if not (1 <= day <= 31 and 1 <= mon <= 12):
+        return v
+    return "%04d-%02d-%02d" % (year, mon, day)
+
+
+def _nmea_sentences(data: bytes):
+    """一帧里可能有好几条语句：按 $ 切开，去掉校验和，返回 [(talker, 类型, [字段...])]"""
+    try:
+        text = bytes(data).decode("utf-8", errors="replace")
+    except Exception:
+        return []
+    out = []
+    for chunk in text.replace("\r", "\n").split("$")[1:]:
+        body = chunk.split("*")[0].strip()
+        body = body.split("\n")[0].strip()
+        if not body or "," not in body:
+            continue
+        parts = body.split(",")
+        head = parts[0].replace(" ", "").upper()
+        if len(head) < 4:
+            continue
+        talker, tp = head[:2], head[-3:]
+        out.append((talker, tp, parts[1:]))
+    return out
+
+
+def parse_nmea(data: bytes) -> List[Tuple[str, str, str]]:
+    """把一帧 NMEA 0183 报文解析成 [(名称, 单位, 值), ...]
+
+    - 一帧里多条语句时按出现顺序合并，同名项后来的覆盖前面的（GGA / RMC 都带经纬度）
+    - 认得的语句（GGA / RMC / VTG / GLL / GSA / GSV / ZDA / HDT / HDG / HPR / MWV /
+      DBT / DPT / VHW / GNS / THS）给真名称和单位，纬度经度换成十进制度
+    - 不认得的语句按「类型 字段N」原样列出来，值照样看得到
+    """
+    rows: List[Tuple[str, str, str]] = []
+    seen = {}
+
+    def put(name, unit, val):
+        name = (name or "").strip()
+        val = str(val if val is not None else "").strip()
+        if not name or val == "":
+            return
+        if name in seen:
+            rows[seen[name]] = (name, unit, val)
+        else:
+            seen[name] = len(rows)
+            rows.append((name, unit, val))
+
+    for talker, tp, parts in _nmea_sentences(data):
+        table = _NMEA_TABLE.get(tp)
+        if not table:
+            for i, val in enumerate(parts, 1):
+                put("%s %s 字段%d" % (talker, tp, i), "", val)
+            continue
+        for idx, spec in enumerate(table):
+            name, unit, kind = spec
+            if kind == "skip":
+                continue
+            if kind == "satlist":
+                prns = [p.strip() for p in parts if p.strip()]
+                if prns:
+                    put(name or "参与定位卫星", "", " ".join(prns))
+                continue
+            val = parts[idx].strip() if idx < len(parts) else ""
+            if val == "":
+                continue
+            if kind in ("lat", "lon"):
+                hemi = ""
+                if idx + 1 < len(parts):
+                    hemi = parts[idx + 1].strip().upper()
+                label = "%s (%s)" % (name, hemi) if hemi else name
+                put(label, unit, _nmea_deg(val, hemi))
+            elif kind == "q":
+                put(name, unit, "%s（%s）" % (val, NMEA_QUALITY[val])
+                    if val in NMEA_QUALITY else val)
+            elif kind == "st":
+                put(name, unit, "%s（%s）" % (val, NMEA_STATUS[val])
+                    if val in NMEA_STATUS else val)
+            elif kind == "date":
+                put(name, unit, _nmea_date(val))
+            elif kind == "utc":
+                put(name, unit, _nmea_time(val))
+            elif kind == "sat":
+                put(name, unit, val)
+            else:
+                put(name, unit, val)
+    return rows
+
+
+
+# ---------- 瑞芬 DCM260 罗盘（姿态传感器） ----------
+RF_CMD_POSE = 0x84          # 传感器应答「数据域 9byte」那个命令字
+RF_AXES = (("横滚 Roll", "°"), ("俯仰 Pitch", "°"), ("航向 Heading", "°"))
+
+
+def _rf_bcd(b1: int, b2: int, b3: int) -> float:
+    """3 字节压缩 BCD → 角度值
+
+    b1 高半字节是符号位（0 正 / 1 负），剩下 5 个半字节是「3 位整数 + 2 位小数」：
+    00 10 50 → +10.50°；10 10 05 → -10.05°；01 04 01 → +104.01°
+    """
+    sign = -1.0 if (b1 >> 4) & 0x0F else 1.0
+    d1, d2 = b1 & 0x0F, (b2 >> 4) & 0x0F
+    d3, d4, d5 = b2 & 0x0F, (b3 >> 4) & 0x0F, b3 & 0x0F
+    for d in (d1, d2, d3, d4, d5):
+        if d > 9:                    # 不是 BCD：当垃圾帧
+            raise ValueError("not bcd")
+    return sign * ((d1 * 100 + d2 * 10 + d3) + (d4 * 10 + d5) / 100.0)
+
+
+def parse_dcm260(data: bytes) -> List[Tuple[str, str, str]]:
+    """瑞芬 DCM260 罗盘应答帧 → [(名称, 单位, 值), ...]，认不出返回 []
+
+    帧（例）：68 0D 00 84 | 00 10 50 10 10 05 01 04 01 | 1C
+    - 68 帧头；0D 长度（含长度字节本身、含校验）；00 地址；84 命令字（姿态数据应答）
+    - 9 字节数据 = Roll / Pitch / Heading 各 3 字节压缩 BCD
+    - 最后 1 字节校验 = 帧头之后所有字节求和取低 8 位
+    """
+    buf = bytes(data or b"")
+    rows: List[Tuple[str, str, str]] = []
+    i = 0
+    n = len(buf)
+    while i < n:
+        if buf[i] != 0x68:
+            i += 1
+            continue
+        if i + 2 > n:
+            break
+        length = buf[i + 1]
+        total = length + 1                 # 长度字节把 0x68 之外的都算进去了
+        if total < 14 or i + total > n:    # 0D 时正好 14 字节：1 头 + 13
+            i += 1
+            continue
+        fr = buf[i:i + total]
+        if (sum(fr[1:-1]) & 0xFF) != fr[-1]:
+            i += 1
+            continue
+        if fr[3] != RF_CMD_POSE:
+            i += 1
+            continue
+        dat = fr[4:13]
+        got = []
+        try:
+            for k in range(3):
+                got.append(_rf_bcd(dat[k * 3], dat[k * 3 + 1], dat[k * 3 + 2]))
+        except ValueError:
+            i += total
+            continue
+        rows = [("%s" % RF_AXES[k][0], RF_AXES[k][1], "%+.2f" % got[k])
+                for k in range(3)]
+        i += total
+    return rows
