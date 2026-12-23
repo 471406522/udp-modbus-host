@@ -2075,7 +2075,7 @@ def t56():
     assert [r[2] for r in rows] == ["俯仰", "航向", "电压", "转速", "温度", "油量"], rows
 
     # 切页只影响左栏参数，表里的行一行不多一行不少
-    for mode in ("tcpc", "mb", "mt", "can", "udp"):
+    for mode in ("tcpc", "mb", "mt", "can", "ind", "udp"):
         uh_app._set_comm(mode)
         pump(0.2)
         rows = rows_now()
@@ -2098,9 +2098,9 @@ def t56():
     assert {r[2]: r for r in rows}["温度"][3] == "K"
     uh_app._set_chan_items("mt", ["温度"], ["℃"])
 
-    # 五路各一条状态胶囊（TCP 客户端 / 服务端不再跟 UDP 挤一个）
+    # 每路各一条状态胶囊（工业协议页也算一路，第 7 条）
     st = [uh_app.pane_state[k].cget("text") for k in uh.CHAN_KEYS]
-    assert len(st) == 6, st
+    assert len(st) == len(uh.CHAN_KEYS), st
     assert all(("监听中" in s) or ("轮询中" in s) or ("已连接" in s)
                or ("未启用" in s) or ("连接中" in s) or ("接收中" in s) for s in st), st
 
@@ -3425,9 +3425,22 @@ def t75():
     return "端口报文表里一条 01 03 读 8 寄存器摆出 8 行 R0–R7；删光后行与 names 一起清空"
 
 
+def _chips_live_all(app_):
+    """测试用：假装七路都在跑，把胶囊全放出来（平时只显示在跑的那几路）"""
+    app_._chan_live = lambda: {k: ("● 测试", True, uh.SUBTEXT) for k in uh.CHAN_KEYS}
+    app_._chips_sync()
+
+
+def _chips_live_restore(app_, real):
+    app_._chan_live = real
+    app_._chips_sync()
+
+
 @case(76, "协议胶囊在「报文流」页：窄窗折 2~3 行不溢出；解析结果页只剩三颗按钮")
 def t76():
     app._set_comm("mb")
+    real_live = app._chan_live
+    _chips_live_all(app)
     keep = list(app.mb_items)
     keep_sp = [dict(x) for x in app.serial_ports]
     item = {"frame": "01 03 00 00 00 04", "on": True, "poll": "200",
@@ -3458,7 +3471,7 @@ def t76():
     geo = app.root.geometry()
     _tab("报文流")
     # 胶囊现在和工具栏同一行（右边是 HEX/ASCII + 暂停接收 + 弹出悬浮窗 + 清空），
-    # 所以按软件自己的最小宽度 1280 来试：这一档应折成 2~3 行且不被挤掉
+    # 所以按软件自己的最小宽度 1280 来试：这一档应折成 2~4 行（第 7 颗是工业协议）且不被挤掉
     app.root.geometry("1280x780")
     pump(0.6)
     views = [v for v in app._chip_views if v["strip"].winfo_exists()]
@@ -3472,8 +3485,8 @@ def t76():
         rows.add(int(c.grid_info()["row"]))
         assert c.winfo_x() >= 0 and c.winfo_x() + c.winfo_width() <= par + 1, (
             c._src, c.winfo_x(), c.winfo_width(), par)
-    assert rows == set(range(len(rows))) and 2 <= len(rows) <= 3, (
-        "胶囊应连续排成 2~3 行、不被挤掉，实际 %s" % sorted(rows))
+    assert rows == set(range(len(rows))) and 2 <= len(rows) <= 4, (
+        "胶囊应连续排成 2~4 行、不被挤掉，实际 %s" % sorted(rows))
 
     # 胶囊在这一页，解析结果页就不该再有了；那边三颗按钮还在
     _tab("解析结果")
@@ -3499,6 +3512,7 @@ def t76():
     app._spcfg_reload()
     app._spcfg_commit()
     app._after_mb_items_changed()
+    _chips_live_restore(app, real_live)
     pump(0.2)
     return "R+T 报文在 RTU / TCP 两路各摆 4 项；胶囊在报文流页折成 %d 行，解析结果页只剩三颗按钮" % len(rows)
 
@@ -3746,6 +3760,8 @@ def t82():
     import types as _t
     back = app.comm
     app._set_comm("udp")
+    real_live = app._chan_live
+    _chips_live_all(app)
     # 胶囊在「报文流」页：先把那一页选出来，否则胶囊没显示、坐标都是 0
     for tid in app.notebook.tabs():
         if "报文流" in app.notebook.tab(tid, "text"):
@@ -3757,18 +3773,18 @@ def t82():
     assert views, "没找到胶囊"
     v = views[0]
     first, last = v["list"][0], v["list"][-1]
-    assert first._src == "udp" and last._src == "can", [c._src for c in v["list"]]
+    assert first._src == "udp" and last._src == "ind", [c._src for c in v["list"]]
     ax, ay = last.winfo_rootx() + 8, last.winfo_rooty() + 6
     tx, ty = first.winfo_rootx() + 4, first.winfo_rooty() + 6
-    v["press"](_t.SimpleNamespace(x_root=ax, y_root=ay), "can")
-    v["motion"](_t.SimpleNamespace(x_root=tx, y_root=ty), "can")
-    v["release"](_t.SimpleNamespace(x_root=tx, y_root=ty), "can")
+    v["press"](_t.SimpleNamespace(x_root=ax, y_root=ay), "ind")
+    v["motion"](_t.SimpleNamespace(x_root=tx, y_root=ty), "ind")
+    v["release"](_t.SimpleNamespace(x_root=tx, y_root=ty), "ind")
     pump(0.2)
     order = [c._src for c in v["list"]]
-    assert order[0] == "can", order
-    assert app.chip_order[0] == "can", app.chip_order
+    assert order[0] == "ind", order
+    assert app.chip_order[0] == "ind", app.chip_order
     cfg = json.load(open(app._config_path(), encoding="utf-8"))
-    assert (cfg.get("chip_order") or [])[:1] == ["can"], cfg.get("chip_order")
+    assert (cfg.get("chip_order") or [])[:1] == ["ind"], cfg.get("chip_order")
     assert app.comm == "udp", "拖动不该顺带切页：%s" % app.comm
     # 不拖、只点一下：还是切页
     v["press"](_t.SimpleNamespace(x_root=tx, y_root=ty), "mb")
@@ -3776,9 +3792,10 @@ def t82():
     pump(0.2)
     assert app.comm == "mb", app.comm
     app._chip_apply_order(list(uh.CHAN_KEYS), persist=True)
+    _chips_live_restore(app, real_live)
     app._set_comm(back)
     pump(0.2)
-    return "CAN 拖到队首：chip_order=%s，拖动不切页、单击照旧切页" % ",".join(cfg.get("chip_order") or [])
+    return "工业协议胶囊拖到队首：chip_order=%s，拖动不切页、单击照旧切页" % ",".join(cfg.get("chip_order") or [])
 
 
 @case(83, "「协议配置」卡片只在有 IP 的页出现：CAN / Modbus 页收起，切回 UDP 原位回来")
@@ -3801,6 +3818,8 @@ def t84():
     import types as _t
     back = app.comm
     app._set_comm("udp")
+    real_live = app._chan_live
+    _chips_live_all(app)
     pump(0.3)
     app.stream_paused = False
     for src in ("udp", "can"):
@@ -3966,6 +3985,7 @@ def t84():
     assert app.stream_float is None
     ex = app.pane_state_extra or {}
     assert all(c not in sum(ex.values(), []) for c in f["chips"].values()), "关窗后胶囊还挂在状态表里"
+    _chips_live_restore(app, real_live)
     app._set_comm(back)
     pump(0.2)
     return "悬浮窗选 CAN 只看 CAN 报文；主界面留在 UDP 页不动；关窗把胶囊从状态表里摘干净"
@@ -4389,6 +4409,8 @@ def t96():
 @case(97, "报文流顶行：胶囊和按钮永远同一行、上沿齐平（窄了胶囊自己减列，按钮不挪到下一行）")
 def t97():
     app._set_comm("udp")
+    real_live = app._chan_live
+    _chips_live_all(app)
     pump(0.2)
     app.notebook.select(0)
     pump(0.3)
@@ -4419,6 +4441,7 @@ def t97():
 
     app.root.geometry(geo or "1240x818+0+0")
     pump(0.6)
+    _chips_live_restore(app, real_live)
     return "三种宽度下按钮都和第一颗胶囊同一行、上沿齐平"
 
 
@@ -4733,7 +4756,7 @@ def t101():
         pump(0.2)
 
 
-@case(102, "32 位类型的字序：ABCD/CDAB/BADC/DCBA 各自解对，16 位不受影响，配置存得下")
+@case(102, "字序：32 位 ABCD/CDAB/BADC/DCBA 各自解对；16 位 BADC/DCBA 高低字节对调；配置存得下")
 def t102():
     import struct
     # ---- 解码本身 ----
@@ -4753,9 +4776,14 @@ def t102():
     assert abs(uh.mb_decode("f32", [0x0000, 0x4248], order="CDAB")[0] - 50.0) < 1e-6
     assert abs(uh.mb_decode("f32", [0x4842, 0x0000], order="BADC")[0] - 50.0) < 1e-6
     assert abs(uh.mb_decode("f32", [0x0000, 0x4842], order="DCBA")[0] - 50.0) < 1e-6
-    # 16 位：字序不起作用（也还按老样子解）
-    assert uh.mb_decode("u16", [0x1234], order="DCBA") == [0x1234]
+    # 16 位：只有 1 个字 —— BADC / DCBA 把这一字的两个字节对调（低字节在前），ABCD / CDAB 原样
+    assert uh.mb_decode("u16", [0x1234], order="ABCD") == [0x1234]
+    assert uh.mb_decode("u16", [0x1234], order="CDAB") == [0x1234]
+    assert uh.mb_decode("u16", [0x1234], order="BADC") == [0x3412]
+    assert uh.mb_decode("u16", [0x1234], order="DCBA") == [0x3412]
+    assert uh.mb_decode("u16", [0x0100], order="BADC") == [1]
     assert uh.mb_decode("i16", [0xFFCE], order="CDAB") == [-50]
+    assert uh.mb_decode("i16", [0xCEFF], order="BADC") == [-50]
     # 乱填的字序当 ABCD
     assert uh.mb_decode("u32", [0x0001, 0x0002], order="XXXX") == [65538]
     # 系数 / 偏移照旧叠在后面
@@ -4983,6 +5011,9 @@ def t105():
     v = app.stream_tree.item(app.stream_tree.get_children()[0], "values")
     assert str(v[list(app.stream_tree["columns"]).index("proto")]) == "UDP 报文", v
     # 顶行排版：第一行胶囊上边不留空，按钮那排和第一行胶囊上沿齐平
+    real_live = app._chan_live
+    _chips_live_all(app)
+    pump(0.3)
     gap = uh.CHIP_ROW_GAP
     strip = app._shead["crow"].winfo_children()[0]      # 胶囊都在这条 strip 里
     chips = [w for w in strip.winfo_children() if w.grid_info()]
@@ -5005,6 +5036,7 @@ def t105():
     assert app._shead["btns"].winfo_rooty() == chips[0].winfo_rooty(), (
         "按钮那排没和第一行胶囊齐平：%d / %d"
         % (app._shead["btns"].winfo_rooty(), chips[0].winfo_rooty()))
+    _chips_live_restore(app, real_live)
     return "协议列：MODBUS RTU / ASCII、UDP 报文；胶囊行距 %d、按钮上沿齐平" % gap
 
 
@@ -5032,9 +5064,9 @@ def t106():
     tvs = [w for w in kids if w.winfo_class() == "Treeview"]
     assert tvs, "端口设置窗里没找到解析方式表"
     pv = tvs[0]
-    # ① 只列 4 行，第 5 项靠滚动条
+    # ① 只列 4 行，后面的靠滚动条（现在 7 项）
     assert int(pv.cget("height")) == 4, pv.cget("height")
-    assert len(pv.get_children()) == 5, pv.get_children()
+    assert len(pv.get_children()) == len(uh.App.SP_KINDS), pv.get_children()
     scrolls = [w for w in win.winfo_children()]
     # ② 主窗里不铺报文表 / 数据定义：只有解析方式这一张表
     assert len(tvs) == 1, [t.cget("height") for t in tvs]
@@ -5363,6 +5395,41 @@ def t110():
         app._ensure_rec_files()
         shutil.rmtree(tmp, ignore_errors=True)
     return "标题 多协议上位机；记录文件 数据记录_Serial.csv；老 RTU / Serial Port 文件自动改名或并表"
+
+
+@case(111, "胶囊跟着协议启动：没跑的那一路不显示，跑起来才出现，停了就收起")
+def t111():
+    back = app.comm
+    app._set_comm("udp")
+    for tid in app.notebook.tabs():
+        if "报文流" in app.notebook.tab(tid, "text"):
+            app.notebook.select(tid)
+    pump(0.45)
+    v = [x for x in app._chip_views if x["strip"].winfo_exists()][0]
+    keep_sock = getattr(app, "sock", None)
+    try:
+        app.sock = None
+        app._refresh_pane_state()
+        pump(0.35)
+        assert not v["by_src"]["udp"].winfo_ismapped(), "没在监听时 UDP 胶囊不该占位置"
+        assert not v["by_src"]["can"].winfo_ismapped(), "CAN 没跑，胶囊不该出现"
+        # 跑起来：只有这一颗出现
+        app.sock = object()
+        app._refresh_pane_state()
+        pump(0.45)
+        assert v["by_src"]["udp"].winfo_ismapped(), "开始监听后 UDP 胶囊该出现"
+        assert not v["by_src"]["can"].winfo_ismapped(), "CAN 没跑，不该跟着冒出来"
+        # 停了就收起
+        app.sock = None
+        app._refresh_pane_state()
+        pump(0.4)
+        assert not v["by_src"]["udp"].winfo_ismapped(), "停止监听后胶囊该收起"
+    finally:
+        app.sock = keep_sock
+        app._refresh_pane_state()
+        pump(0.25)
+        app._set_comm(back)
+    return "UDP 监听时出现一颗、停止后收起；没启动的 CAN 始终不出现"
 
 
 @case(51, "关窗收尾（存盘不抛异常、线程全停）")
