@@ -23,6 +23,7 @@ import math
 import os
 import queue
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -34,7 +35,11 @@ from tkinter import ttk, messagebox, filedialog
 
 import udp_parser as up
 
-APP_VER = "1.3.0"          # 软件版本：改这里，标题栏和 README 都跟着走
+APP_NAME = "多协议上位机"      # 软件名：窗口标题、顶栏品牌字都用它（标题上不挂版本号）
+APP_VER = "1.3.7"          # 内部版本号：只用于 README / 发布，界面不显示
+# 默认开窗的客户区大小（物理像素）：开窗量出来就是 2484x1700（含标题栏和边框）。
+# 高 DPI 屏上这个进程拿到的坐标是"逻辑像素"，实际除以缩放比再用，见 App._def_size()。
+TARGET_W, TARGET_H = 2480, 1636
 
 try:                                    # CAN 后端（虚拟回环 / SLCAN / 各家 USB-CAN DLL）
     import can_bus as cb
@@ -80,7 +85,9 @@ LEFT_W = 456        # 左栏宽度（够放下最长的那行标签）
 TITLE_FONT = ("Microsoft YaHei UI", 10, "bold")
 TINY = ("Microsoft YaHei UI", 8)
 
+CFG_DIR_NAME = "config"          # 软件目录下的配置文件夹：配置 / 记录 / 运行锁都放这里
 CONFIG_NAME = "udp_config.json"
+LOCK_NAME = "运行锁.lock"        # 单实例锁，也放在 config 里
 ICON_NAME = "报文解析上位机.ico"      # 窗口/任务栏图标（打包时随 exe 一起带上）
 MAX_ROWS = 500
 MAX_HISTORY = 20000          # 历史缓存的最大帧数（供导出 CSV / 曲线使用）
@@ -97,6 +104,10 @@ CHAN_PICK_OF = {v: k for k, v in CHAN_PICK.items()}      # 显示名 → 通道�
 CHAN_PICK_OF.update({"Modbus RTU": "mb", "RTU": "mb"})   # 老配置里的叫法照样认
 CHAN_LABEL = {"udp": "UDP", "tcpc": "TCP客户端", "tcps": "TCP服务端",
               "mb": "Serial Port", "mt": "TCP", "can": "CAN"}
+# 记录 CSV 的文件名后缀（界面上叫 Serial Port，文件名用短的 Serial：数据记录_Serial.csv）
+REC_LABEL = dict(CHAN_LABEL, mb="Serial")
+# 老版本用过的记录文件后缀：开机时改名 / 并进新表，历史不丢
+REC_OLD_LABELS = {"mb": ("Serial Port", "RTU")}
 # 窄地方（顶栏、勾选项）用的短名，免得把一行挤爆
 CHAN_SHORT = {"udp": "UDP", "tcpc": "TCP客", "tcps": "TCP服", "mb": "Serial", "mt": "TCP",
               "can": "CAN"}
@@ -527,7 +538,6 @@ DEFAULT_CFG = {
     "mb_scale": "1",
     "mb_bias": "0",
     "mb_poll": "200",
-    "mb_sim": True,
     "mb_names": "",
     # ---- 端口配置：可以同时开好几个串口（每个口一套解析方式）----
     "serial_ports": [],
@@ -572,7 +582,7 @@ MB_ORDER_HINT = {"ABCD": "高字在前", "CDAB": "字交换（低字在前）",
                  "BADC": "字内字节对调", "DCBA": "四字节倒序"}
 
 # 一条 Modbus 轮询项（左栏表格的一行）
-REC_DIR_NAME = "记录"          # 软件目录下的记录根文件夹（按日期再分一层）
+REC_DIR_NAME = "记录"          # 记录根文件夹（默认在 软件目录\config 下，每路一个文件一直写）
 REC_FILE_STEM = "数据记录"      # 每路一个文件一直写：数据记录_UDP.csv / _TCP客户端.csv / _RTU.csv…
 
 DEFAULT_MB_ITEM = {"frame": "01 03 00 00 00 08", "kind": "u16", "scale": "1",
@@ -1449,7 +1459,7 @@ class App:
     def _build_window(self):
         self.root = tk.Tk()
         self.raw_title_var = tk.StringVar(master=self.root, value=CHAN_TITLE["udp"])  # 当前页协议名
-        self.root.title("简易上位机 v%s" % APP_VER)
+        self.root.title(APP_NAME)
         self.root.configure(bg=BG)
         _sc = os.environ.get("UH_UI_SCALE")      # 高 DPI 屏上想放大/缩小界面可用它固定缩放
         if _sc:
@@ -1457,7 +1467,8 @@ class App:
                 self.root.tk.call("tk", "scaling", float(_sc))
             except Exception:
                 pass
-        self.root.geometry("1320x862")
+        self.win_w, self.win_h = self._def_size()
+        self.root.geometry("%dx%d" % (self.win_w, self.win_h))
         self.root.minsize(1280, 768)
         self._apply_window_icon()
 
@@ -1552,6 +1563,25 @@ class App:
                       darkcolor=[("disabled", BG)],
                       troughcolor=[("disabled", BG), ("!disabled", BG)])
 
+    def _def_size(self):
+        """默认开窗尺寸：按 2480x1636 物理像素换算成这层窗口用的坐标
+
+        200% 缩放的屏上 Tk 拿到的是逻辑像素（窗口被系统整体放大 2 倍），
+        所以这里按「物理宽度 / Tk 看到的宽度」求出倍数，再折算，
+        最终量出来的窗口就是用户要求的那张截图的尺寸。
+        """
+        tw, th = TARGET_W, TARGET_H
+        ratio = 1.0
+        try:
+            # GetScaleFactorForDevice 不受进程 DPI 感知影响，未声明感知时也返回真实缩放（200）
+            ratio = float(ctypes.windll.shcore.GetScaleFactorForDevice(0)) / 100.0
+        except Exception:
+            ratio = 1.0
+        if ratio <= 1.01:                  # 100% 缩放：Tk 坐标就是物理像素
+            ratio = 1.0
+        return (max(900, int(round(tw / ratio))),
+                max(560, int(round(th / ratio))))
+
     def _work_area(self):
         """桌面可用区域 (x, y, 宽, 高)：已经扣掉任务栏。
 
@@ -1588,8 +1618,10 @@ class App:
             self.root.minsize(min_w, min_h)
         except Exception:
             pass
-        w = min(max(1240, self.root.winfo_reqwidth() + 4), cap_w)
-        h = min(max(700, self.root.winfo_reqheight() + 2), cap_h)
+        # 默认开窗就按 2480x1636（物理像素；外框再多一圈边框 + 标题栏）。
+        # 内容再宽也不再往外撑：宽了就横向挤一挤，用户按截图这个尺寸用得正好。
+        w = min(self.win_w, cap_w)
+        h = min(self.win_h, cap_h)
         x = max(ax, ax + (aw - w) // 2)
         self.root.geometry("%dx%d+%d+%d" % (w, h, x, ay + 8))
 
@@ -1660,14 +1692,7 @@ class App:
         head = tk.Frame(bar, bg=PANEL)          # 第一行：标题 + 页面切换 + 状态 + 时钟
         head.pack(side="top", fill="x", padx=PAD + 2, pady=(9, 7))
 
-        tk.Label(head, text="报文解析", bg=PANEL, fg=TEXT,
-                 font=("Microsoft YaHei UI", 12, "bold")).pack(side="left")
-        tk.Label(head, text="六路", bg=PANEL2, fg=SUBTEXT, font=TINY,
-                 padx=6, pady=2).pack(side="left", padx=(8, 10))
-
-        tk.Label(head, text="页面", bg=PANEL, fg=SUBTEXT, font=SMALL).pack(
-            side="left", padx=(0, 5))
-
+        # 顶栏第一行不再放「软件名 / 六路 / 页面」这些字：直接从页面色条 + 下拉框起
         # 页面切换：一个下拉框（五页各有自己的参数、规则、数据定义、报文流、解析结果）
         self.page_mark = tk.Frame(head, bg=CHAN_COLOR["udp"], width=4, height=22)
         self.page_mark.pack(side="left", padx=(0, 5))
@@ -3256,9 +3281,6 @@ class App:
             ("desc", "项", 36, "center", False, 36),
             ("poll", "周期ms", 66, "center", False, 66)), height=5)
 
-        # 模拟从站只在「页面级 RTU 轮询」里用（界面上不摆了，变量留着给老配置兜底）
-        self.mb_sim_var = tk.BooleanVar(value=True)
-
         self.mb_hint = tk.Label(b, text="", bg=PANEL, fg=SUBTEXT, font=TINY,
                                 wraplength=400, justify="left", anchor="w")
         self.mb_hint.pack(fill="x", pady=(5, 0))
@@ -3951,7 +3973,6 @@ class App:
                 "stopbits": 2 if self.stopbits_var.get() == "2" else 1,
                 "tcp_ip": tcp_ip, "tcp_port": tcp_port,
                 "items": items, "names": names, "units": units,
-                "sim": bool(self.mb_sim_var.get()),
                 "func": first["fd"]["func"], "slave": first["fd"]["slave"],
                 "frame_text": first["frame"],
                 "poll_ms": max(20, sum(r["poll_ms"] for r in items)),
@@ -4281,6 +4302,78 @@ class App:
         src = globals().get("__file__") or (sys.argv[0] if sys.argv else "")
         return os.path.dirname(os.path.abspath(src or "."))
 
+    @staticmethod
+    def _cfg_dir():
+        """软件目录下的 config 文件夹：配置、记录、运行锁全放这儿，没有就建出来"""
+        d = os.path.join(App._app_dir(), CFG_DIR_NAME)
+        try:
+            os.makedirs(d, exist_ok=True)
+        except Exception:
+            pass
+        return d
+
+    @staticmethod
+    def _migrate_into_config():
+        """老版本把 udp_config.json、记录 丢在软件目录根下：第一次跑新版自动搬进 config，别丢配置和历史"""
+        app_dir = App._app_dir()
+        cfg_dir = App._cfg_dir()
+        for name in (CONFIG_NAME, REC_DIR_NAME):
+            src = os.path.join(app_dir, name)
+            dst = os.path.join(cfg_dir, name)
+            if not os.path.exists(src):
+                continue
+            if not os.path.exists(dst):
+                try:
+                    shutil.move(src, dst)
+                    continue
+                except Exception:
+                    continue
+            if os.path.isdir(src) and os.path.isdir(dst):
+                # 两边都有记录文件夹：老位置剩下的并进 config（同名文件进 _旧\，绝不覆盖新数据）
+                App._merge_dir_into(src, dst)
+        src_lock = os.path.join(app_dir, LOCK_NAME)     # 老运行锁也清走，根目录别留垃圾
+        try:
+            if os.path.exists(src_lock):
+                if os.path.exists(os.path.join(cfg_dir, LOCK_NAME)):   # 新的已经在用了，老的空壳直接删
+                    os.remove(src_lock)
+                else:
+                    shutil.move(src_lock, os.path.join(cfg_dir, LOCK_NAME))
+        except Exception:
+            pass
+        return cfg_dir
+
+    @staticmethod
+    def _merge_dir_into(src, dst):
+        """把 src 目录里的东西并进 dst：同名文件夹递归并，同名文件挪到 dst\\_旧\\，不动已有数据"""
+        try:
+            items = os.listdir(src)
+        except Exception:
+            return
+        for it in items:
+            s2, d2 = os.path.join(src, it), os.path.join(dst, it)
+            try:
+                if os.path.isdir(s2) and os.path.isdir(d2):
+                    App._merge_dir_into(s2, d2)
+                elif not os.path.exists(d2):
+                    shutil.move(s2, d2)
+                else:
+                    old = os.path.join(dst, "_旧")
+                    os.makedirs(old, exist_ok=True)
+                    stem, ext = os.path.splitext(it)
+                    target = os.path.join(old, it)
+                    k = 1
+                    while os.path.exists(target):
+                        target = os.path.join(old, "%s_%d%s" % (stem, k, ext))
+                        k += 1
+                    shutil.move(s2, target)
+            except Exception:
+                pass
+        try:
+            if not os.listdir(src):          # 搬空了就删掉老文件夹，根目录别留空壳
+                os.rmdir(src)
+        except Exception:
+            pass
+
     def _rec_root(self):
         """记录根目录：用户填了就用填的，留空用「软件目录\\记录」"""
         raw = self.rec_path_var.get().strip() if hasattr(self, "rec_path_var") else ""
@@ -4289,7 +4382,7 @@ class App:
             if ext.lower() == ".csv":       # 老配置里填的是文件名，取它所在目录
                 return os.path.dirname(base) or self._app_dir()
             return raw
-        return os.path.join(self._app_dir(), REC_DIR_NAME)
+        return os.path.join(self._cfg_dir(), REC_DIR_NAME)
 
     def _rec_dir(self, ts=None):
         """记录目录：就用根目录。不再按天分子文件夹，每路协议一个固定文件一直往下记"""
@@ -4326,6 +4419,11 @@ class App:
 
     def _ensure_rec_files(self):
         """开机自检：记录目录和各路文件，缺哪个补哪个（带表头）"""
+        for _src in CHAN_KEYS:                        # 老文件名先改过来，不管那一路开没开记录
+            try:
+                self._rec_absorb_legacy_name(_src)    # RTU / Serial Port → Serial
+            except Exception:
+                pass
         made, exist = [], []
         for src in CHAN_KEYS:
             if hasattr(self, "rec_vars") and not self.rec_vars[src].get():
@@ -4419,12 +4517,12 @@ class App:
         root, ext = os.path.splitext(base)
         if ext.lower() != ".csv":
             root, ext = base, ".csv"
-        return "%s_%s%s" % (root, CHAN_LABEL[src], ext or ".csv")
+        return "%s_%s%s" % (root, REC_LABEL[src], ext or ".csv")
 
     def _rec_dir_text(self):
         """左栏那行目录文字：太长从中间省略，但始终能看到「记录」那个文件夹名"""
         if not self.rec_path_var.get().strip():
-            return "软件目录\\%s" % REC_DIR_NAME
+            return "软件目录\\%s\\%s" % (CFG_DIR_NAME, REC_DIR_NAME)
         path = self._rec_dir()
         if len(path) > 18:
             path = "…" + path[-17:]
@@ -4562,50 +4660,80 @@ class App:
         parts = sorted(f for f in os.listdir(folder) if pat.match(f))
         done = []
         for fn in parts:
-            p = os.path.join(folder, fn)
+            if self._rec_absorb_one(base, os.path.join(folder, fn)):
+                done.append(fn)
+        return done
+
+    def _rec_absorb_one(self, base, p):
+        """把一个 csv 按列名并进 base，并进去就删掉它；成功返回 True"""
+        try:
+            with open(p, "r", encoding="utf-8-sig", newline="") as f:
+                rows = [r for r in csv.reader(f) if r]
+        except Exception:
+            return False
+        if len(rows) < 2:                    # 空壳，直接删
             try:
-                with open(p, "r", encoding="utf-8-sig", newline="") as f:
-                    rows = [r for r in csv.reader(f) if r]
+                os.remove(p)
+                return True
             except Exception:
+                return False
+        cols = [c.strip() for c in rows[0]]
+        if not cols or cols[0].lstrip("\ufeff") not in ("时间", "time", "Time"):
+            return False
+        cols[0] = "时间"
+        if base and os.path.exists(base) and os.path.getsize(base) > 0:
+            self._rec_merge_header(base, cols)          # 主文件先补上这些列
+        else:
+            with open(base, "w", encoding="utf-8-sig", newline="") as f:
+                csv.writer(f).writerow(cols)
+        head = self._rec_head_of(base) or cols
+        idx = {c: i for i, c in enumerate(cols)}
+        out = []
+        for r in rows[1:]:
+            vals = []
+            for c in head[1:]:
+                k = idx.get(c)
+                vals.append(r[k] if k is not None and k < len(r) else "")
+            out.append([r[0]] + vals)
+        try:
+            with open(base, "a", newline="", encoding="utf-8") as f:
+                w = csv.writer(f)
+                for row in out:
+                    w.writerow(row)
+                f.flush()
+        except Exception:
+            return False
+        try:
+            os.remove(p)                     # 并进去了就删掉老文件
+            return True
+        except Exception:
+            return False
+
+    def _rec_absorb_legacy_name(self, src):
+        """老版本的 数据记录_RTU.csv / 数据记录_Serial Port.csv → 数据记录_Serial.csv
+        新名字还没有就直接改名（历史接着往下写）；两边都有就按列名并进新表再删老的。"""
+        olds = REC_OLD_LABELS.get(src) or ()
+        if not olds:
+            return []
+        base = self._rec_file_of(src)
+        folder = os.path.dirname(base)
+        if not folder or not os.path.isdir(folder):
+            return []
+        ext = os.path.splitext(base)[1] or ".csv"
+        done = []
+        for lab in olds:
+            p = os.path.join(folder, "%s_%s%s" % (REC_FILE_STEM, lab, ext))
+            if not os.path.isfile(p):
                 continue
-            if len(rows) < 2:                # 空壳，直接删
+            if not os.path.exists(base) or os.path.getsize(base) == 0:
                 try:
-                    os.remove(p)
-                    done.append(fn)
+                    os.replace(p, base)
+                    done.append(os.path.basename(p))
                 except Exception:
                     pass
                 continue
-            cols = [c.strip() for c in rows[0]]
-            if not cols or cols[0].lstrip("\ufeff") not in ("时间", "time", "Time"):
-                continue
-            cols[0] = "时间"
-            if base and os.path.exists(base) and os.path.getsize(base) > 0:
-                self._rec_merge_header(base, cols)      # 主文件先补上这些列
-            else:
-                with open(base, "w", encoding="utf-8-sig", newline="") as f:
-                    csv.writer(f).writerow(cols)
-            head = self._rec_head_of(base) or cols
-            idx = {c: i for i, c in enumerate(cols)}
-            out = []
-            for r in rows[1:]:
-                vals = []
-                for c in head[1:]:
-                    k = idx.get(c)
-                    vals.append(r[k] if k is not None and k < len(r) else "")
-                out.append([r[0]] + vals)
-            try:
-                with open(base, "a", newline="", encoding="utf-8") as f:
-                    w = csv.writer(f)
-                    for row in out:
-                        w.writerow(row)
-                    f.flush()
-            except Exception:
-                continue
-            try:
-                os.remove(p)                 # 并进去了就删分身
-                done.append(fn)
-            except Exception:
-                pass
+            if self._rec_absorb_one(base, p):
+                done.append(os.path.basename(p))
         return done
 
     def _rec_close(self, src):
@@ -4826,7 +4954,7 @@ class App:
         self.stream_title = tk.Label(pstack, text="报文", bg=PANEL, fg=SUBTEXT,
                                      font=SMALL, anchor="e")
         # 按钮统一从左边排：窄窗时这一排自己占一行，左端就跟第一颗胶囊对齐
-        ttk.Button(btns, text="弹出悬浮窗", width=10,
+        ttk.Button(btns, text="悬浮窗", width=6,
                    command=self._stream_float).pack(side="left", padx=(0, 6), anchor="n")
         ttk.Button(btns, text="清空", width=6,
                    command=self._clear).pack(side="left", anchor="n")
@@ -4835,35 +4963,9 @@ class App:
         crow = tk.Frame(inner, bg=PANEL)
         crow.pack(side="left", fill="x", expand=True, anchor="n")
         self.pane_state = self._parse_chips(crow)
+        # 顶行固定：左边胶囊、右边按钮，两边上沿齐平；窗口窄了胶囊自己少放几列，按钮不挪窝
         self._shead = {"inner": inner, "crow": crow, "btns": btns, "wide": True}
 
-        def _shead_fit(_e=None):
-            """够宽：胶囊和按钮同一行；不够宽：胶囊一行、按钮挪到下面右对齐"""
-            st = getattr(self, "_shead", None)
-            if not st:
-                return
-            try:
-                v = getattr(st["crow"].winfo_children()[0], "_view", None)
-                need = (v or {}).get("need3") or 440
-                bw = st["btns"].winfo_reqwidth()
-                wide = st["inner"].winfo_width() >= need + bw + 14
-            except Exception:
-                return
-            if wide == st["wide"] and st["crow"].winfo_manager():
-                return
-            st["wide"] = wide
-            st["crow"].pack_forget()
-            st["btns"].pack_forget()
-            if wide:
-                st["btns"].pack(side="right", anchor="n")
-                st["crow"].pack(side="left", fill="x", expand=True, anchor="n")
-            else:
-                st["crow"].pack(side="top", fill="x")
-                st["btns"].pack(side="top", fill="x", anchor="e",
-                                pady=(CHIP_ROW_GAP, 0))
-
-        self._shead_fit = _shead_fit
-        inner.bind("<Configure>", _shead_fit, add="+")
         tk.Frame(tab, bg=BORDER, height=1).pack(side="top", fill="x")
 
         # ---- 来源下拉：串口 / IP / 连接分开看 ----
@@ -5856,10 +5958,10 @@ class App:
             mark.pack_propagate(False)
             name = tk.Label(chip, text=CHIP_TITLE[src], bg=PANEL2, fg=TEXT,
                             font=TINY, cursor="fleur")
-            name.pack(side="left", padx=(6, 3), pady=3)
+            name.pack(side="left", padx=(5, 3), pady=3)
             st = tk.Label(chip, text="○ 未启用", bg=PANEL2, fg=SUBTEXT, font=TINY,
                           cursor="fleur")
-            st.pack(side="left", padx=(0, 6))
+            st.pack(side="left", padx=(0, 4))
             chip._src = src
             for w in (chip, mark, name, st):     # 点名字、点状态、点空白都能拖动 / 跳页
                 w.bind("<ButtonPress-1>", lambda e, s=src: _press(e, s))
@@ -5907,7 +6009,9 @@ class App:
                 col = i % cols
                 c.grid(row=i // cols, column=col, sticky="w",
                        padx=(0, 0 if col == cols - 1 else gap),
-                       pady=CHIP_ROW_GAP // 2)
+                       # 第一行不留上间距：这一排上沿要和同一行的按钮齐平
+                       pady=(0 if i < cols else CHIP_ROW_GAP // 2,
+                             CHIP_ROW_GAP // 2))
             # 给外层排版用：三列一行到底要多少像素（顶栏要不要折行看这个）
             view["need3"] = _row_need(min(3, n), 6)
 
@@ -10068,8 +10172,8 @@ class App:
         # 窗口比左栏画布多出来的部分：顶栏 + 状态栏 + 外边距
         overhead = max(0, self.root.winfo_height() - self.left_canvas.winfo_height())
         w = self.root.winfo_width()
-        if w <= 1:
-            w = max(1240, self.root.winfo_reqwidth() + 4)
+        if w <= 1:                          # 还没映射出来：先按默认开窗宽度算
+            w = self.win_w
         ax, ay, aw, ah = self._work_area()
         w = min(w, aw - 24)
         # 窗口被拉窄了：先把左栏收回上限内，右边留出最少 420 px
@@ -10077,7 +10181,10 @@ class App:
             self._apply_left_w(getattr(self, "left_w", LEFT_W))
         except Exception:
             pass
-        h = min(max(700, left_need + overhead + 6), ah - 64, 900)
+        # 高度按默认开窗尺寸走（DEF_H）：不再为了塞下左栏内容把窗口往高里拉，
+        # 左栏放不下就出滚动条；用户自己拖高了就保持他拖的高度
+        cur_h = self.root.winfo_height()
+        h = min(max(self.win_h, cur_h if cur_h > 1 else 0), ah - 64)
         self.root.geometry("%dx%d" % (w, h))
         self.root.after_idle(self._sync_left_scroll)
         self.root.after(600, self._sync_left_scroll)
@@ -12947,10 +13054,9 @@ class App:
         p = self._mb_params("rtu")
         if p is None:
             return
-        if not p["sim"] and serial is None:
+        if serial is None:
             self._warn_box("缺少依赖", "没装 pyserial，无法打开 Serial Port。\n"
-                                             "请执行：pip install pyserial\n"
-                                             "或勾上「模拟从站」先用内部数据看界面。")
+                                             "请执行：pip install pyserial")
             return
         self._refresh_poll_sig()
         p.update(self._poll_sig["rtu"])      # 线程拿的是「快照」，改表时整份换掉
@@ -12962,10 +13068,8 @@ class App:
         self._mb_live = "%s %d" % (p["port"], p["baud"])
         self._update_run_state()
         self.stat_left.configure(
-            text="%s %s ● %d 条报文 · %d 项数据 · 一轮约 %d ms%s"
-                 % ("模拟从站" if p["sim"] else "Serial Port 轮询", p["port"], len(p["items"]),
-                    len(p["names"]), p["poll_ms"],
-                    "（独立模拟，不走 Serial Port）" if p["sim"] else ""))
+            text="Serial Port 轮询 %s ● %d 条报文 · %d 项数据 · 一轮约 %d ms"
+                 % (p["port"], len(p["items"]), len(p["names"]), p["poll_ms"]))
         self._save_config()
 
     def _stop_mb(self):
@@ -13000,19 +13104,18 @@ class App:
         items, names = sig["items"], list(sig["names"])
         carry = {}                     # 换快照后按数据项名字把老值接上
         last = ["—"] * len(names)
-        if not p["sim"]:
-            par = {"N": serial.PARITY_NONE, "E": serial.PARITY_EVEN,
-                   "O": serial.PARITY_ODD, "M": serial.PARITY_MARK,
-                   "S": serial.PARITY_SPACE}.get(p["parity"], serial.PARITY_NONE)
-            try:
-                ser = serial.Serial(p["port"], p["baud"], bytesize=p["bytesize"],
-                                    parity=par, stopbits=p["stopbits"], timeout=0.35)
-            except Exception as e:
-                blank = {"frame": "", "i": 0, "start": 0}
-                self.q.put(("mb", self._mb_payload(time.time(), None, b"", b"", False,
-                                                   "打开 Serial Port %s 失败：%s" % (p["port"], e),
-                                                   p, (items[0] if items else blank), last)))
-                return
+        par = {"N": serial.PARITY_NONE, "E": serial.PARITY_EVEN,
+               "O": serial.PARITY_ODD, "M": serial.PARITY_MARK,
+               "S": serial.PARITY_SPACE}.get(p["parity"], serial.PARITY_NONE)
+        try:
+            ser = serial.Serial(p["port"], p["baud"], bytesize=p["bytesize"],
+                                parity=par, stopbits=p["stopbits"], timeout=0.35)
+        except Exception as e:
+            blank = {"frame": "", "i": 0, "start": 0}
+            self.q.put(("mb", self._mb_payload(time.time(), None, b"", b"", False,
+                                               "打开 Serial Port %s 失败：%s" % (p["port"], e),
+                                               p, (items[0] if items else blank), last)))
+            return
         due = [time.time() for _ in items]
         try:
             while not self.mb_stop.is_set():
@@ -13043,13 +13146,10 @@ class App:
                 req = mb_frame_rtu(r["body"])         # 报文 + 自动补的 CRC
                 resp = b""
                 try:
-                    if ser is not None:
-                        ser.reset_input_buffer()
-                        ser.write(req)
-                        ser.flush()
-                        resp = ser.read(r.get("resp_len") or 256)
-                    else:
-                        resp = self._mb_sim_response(r, t0)
+                    ser.reset_input_buffer()
+                    ser.write(req)
+                    ser.flush()
+                    resp = ser.read(r.get("resp_len") or 256)
                     func = r["fd"]["func"]
                     if func in (1, 2):               # 读线圈 / 离散输入：每点 0/1
                         bits = mb_bits(resp, r["fd"]["slave"], func, r["count"])
@@ -13098,23 +13198,6 @@ class App:
              "key": (op or {}).get("key"), "values": values}
         self.q.put(("wr", d))
 
-    def _wr_sim_resp(self, body, func, kind, addr, num):
-        """模拟从站对写/读一次命令的应答"""
-        if func in (5, 6, 15, 16):
-            return mb_rtu_raw(body)                 # 写：原帧回显
-        n = max(1, num or 1)
-        if func in (1, 2):
-            nbyte = (n + 7) // 8
-            data = bytearray(nbyte)
-            for i in range(n):
-                if (addr + i) % 2 == 0:
-                    data[i // 8] |= 1 << (i % 8)
-            return mb_rtu_raw(bytes([body[0], func, nbyte]) + bytes(data))
-        regs = [((addr + i) * 7) & 0xFFFF for i in range(n)]
-        body2 = bytes([body[0], func, (n * 2) & 0xFF])
-        body2 += b"".join(bytes([v >> 8 & 0xFF, v & 0xFF]) for v in regs)
-        return mb_rtu_raw(body2)
-
     def _wr_exec_rtu(self, ser, src, op):
         """在 RTU 轮询线程里执行一条写 / 读一次命令"""
         read = op.get("op") == "read"
@@ -13123,13 +13206,10 @@ class App:
         else:
             body, rlen, func = mb_write_body(op["kind"], op["slave"], op["addr"], op["values"])
         req = mb_rtu_raw(body)
-        if ser is None:
-            resp = self._wr_sim_resp(body, func, op["kind"], op["addr"], op.get("num", 1))
-        else:
-            ser.reset_input_buffer()
-            ser.write(req)
-            ser.flush()
-            resp = ser.read(rlen)
+        ser.reset_input_buffer()
+        ser.write(req)
+        ser.flush()
+        resp = ser.read(rlen)
         if read:
             if op["kind"] == "coil":
                 vals = mb_bits(resp, op["slave"], func, op.get("num", 1))
@@ -13139,29 +13219,6 @@ class App:
         else:
             mb_check_ack(resp, op["slave"], func)
             self._wr_report(src, op, True, "", req, resp)
-
-    def _mb_sim_response(self, r, ts):
-        """模拟从站：按正弦造数据，拼出完全合法的 Modbus 响应帧（含 CRC）"""
-        func = r["fd"]["func"]
-        if func in (1, 2):                         # 读线圈：造一组交替的 0/1，看着像灯在闪
-            n = max(1, r["count"])
-            nbyte = (n + 7) // 8
-            data = bytearray(nbyte)
-            for i in range(n):
-                if (int(ts * 1.5) + i) % 4 < 2:
-                    data[i // 8] |= 1 << (i % 8)
-            body = bytes([r["fd"]["slave"] & 0xFF, func & 0xFF, nbyte]) + bytes(data)
-            crc = mb_crc16(body)
-            return body + bytes([crc & 0xFF, (crc >> 8) & 0xFF])
-        n = r["count"] if func in MB_REG_FUNCS else 1
-        regs = []
-        for i in range(n):
-            ph = ts * 0.9 + (r["i"] * 3 + i) * 0.7      # 每条报文的波形错开，便于分辨
-            regs.append(int(12000 + 9000 * math.sin(ph) + 900 * math.sin(ph * 2.3)) & 0xFFFF)
-        body = bytes([r["fd"]["slave"] & 0xFF, func & 0xFF, (n * 2) & 0xFF])
-        body += b"".join(bytes([x >> 8 & 0xFF, x & 0xFF]) for x in regs)
-        crc = mb_crc16(body)
-        return body + bytes([crc & 0xFF, (crc >> 8) & 0xFF])
 
     @staticmethod
     def _func_text(func):
@@ -13186,11 +13243,9 @@ class App:
         self._mt_live = "%s:%d" % (p["tcp_ip"], p["tcp_port"])
         self._update_run_state()
         self.stat_left.configure(
-            text="%s %s ● %d 条报文 · %d 项数据 · 一轮约 %d ms%s"
-                 % ("模拟从站" if p["sim"] else "TCP 轮询",
-                    "%s:%d" % (p["tcp_ip"], p["tcp_port"]), len(p["items"]),
-                    len(p["names"]), p["poll_ms"],
-                    "（独立模拟，不走网络）" if p["sim"] else ""))
+            text="TCP 轮询 %s:%d ● %d 条报文 · %d 项数据 · 一轮约 %d ms"
+                 % (p["tcp_ip"], p["tcp_port"], len(p["items"]),
+                    len(p["names"]), p["poll_ms"]))
         self._save_config()
 
     def _stop_mt(self):
@@ -13213,12 +13268,6 @@ class App:
             buf += chunk
         return buf
 
-    def _mt_sim_response(self, r, ts, tid):
-        """模拟从站（TCP）：拿 RTU 模拟帧去掉从站地址和 CRC，只留 PDU，套上 MBAP 头"""
-        rtu = self._mb_sim_response(r, ts)      # 从站地址 + PDU + CRC16
-        pdu = rtu[1:-2]
-        return struct.pack(">HHHB", tid & 0xFFFF, 0, len(pdu) + 1, r["fd"]["slave"] & 0xFF) + pdu
-
     def _wr_exec_tcp(self, sock, p, tid, op):
         """在 TCP 轮询线程里执行一条写 / 读一次命令"""
         read = op.get("op") == "read"
@@ -13227,14 +13276,10 @@ class App:
         else:
             body, _rlen, func = mb_write_body(op["kind"], op["slave"], op["addr"], op["values"])
         req = mb_tcp_frame(tid, None, body)
-        if p["sim"] or sock is None:
-            resp = mb_tcp_frame(tid, None, self._wr_sim_resp(body, func, op["kind"],
-                                                             op["addr"], op.get("num", 1))[1:-2])
-        else:
-            sock.sendall(req)
-            hdr = self._recv_exact(sock, 6)
-            length = struct.unpack(">H", hdr[4:6])[0]
-            resp = hdr + self._recv_exact(sock, max(1, length))
+        sock.sendall(req)
+        hdr = self._recv_exact(sock, 6)
+        length = struct.unpack(">H", hdr[4:6])[0]
+        resp = hdr + self._recv_exact(sock, max(1, length))
         if read:
             if op["kind"] == "coil":
                 vals = mb_tcp_bits(resp, tid, op["slave"], func, op.get("num", 1))
@@ -13260,7 +13305,7 @@ class App:
                 op = self._wr_take("mt")
                 if op is not None:
                     try:
-                        if sock is None and not p["sim"]:
+                        if sock is None:
                             sock = socket.create_connection((p["tcp_ip"], p["tcp_port"]),
                                                             timeout=2.0)
                             sock.settimeout(1.0)
@@ -13288,20 +13333,17 @@ class App:
                 t0 = time.time()
                 req = b""
                 try:
-                    if sock is None and not p["sim"]:
+                    if sock is None:
                         sock = socket.create_connection((p["tcp_ip"], p["tcp_port"]),
                                                         timeout=2.0)
                         sock.settimeout(1.0)
                     tid = (tid + 1) & 0xFFFF
                     req = mb_tcp_frame(tid, None, r["body"])   # 报文 + MBAP 头（单元号取首字节）
-                    if p["sim"]:
-                        resp = self._mt_sim_response(r, t0, tid)
-                    else:
-                        sock.sendall(req)
-                        hdr = self._recv_exact(sock, 6)
-                        # MBAP 的 Length 字段算的是「单元号 + PDU」后的字节数，正好是头 6 字节之后要读的量
-                        length = struct.unpack(">H", hdr[4:6])[0]
-                        resp = hdr + self._recv_exact(sock, max(1, length))
+                    sock.sendall(req)
+                    hdr = self._recv_exact(sock, 6)
+                    # MBAP 的 Length 字段算的是「单元号 + PDU」后的字节数，正好是头 6 字节之后要读的量
+                    length = struct.unpack(">H", hdr[4:6])[0]
+                    resp = hdr + self._recv_exact(sock, max(1, length))
                     func = r["fd"]["func"]
                     if func in (1, 2):
                         bits = mb_tcp_bits(resp, tid, r["fd"]["slave"], func, r["count"])
@@ -13387,7 +13429,7 @@ class App:
                 c = self._wr_tcp_cfg()
                 sock = socket.create_connection((c["ip"], c["port"]), timeout=2.0)
                 sock.settimeout(1.0)
-                self._wr_exec_tcp(sock, {"sim": False}, 1, op)
+                self._wr_exec_tcp(sock, {}, 1, op)
         except Exception as e:
             self._wr_report(src, op, False, str(e))
         finally:
@@ -14952,8 +14994,8 @@ class App:
 
     # ==================== 配置 ====================
     def _config_path(self):
-        base = os.path.dirname(os.path.abspath(sys.argv[0]))
-        return os.path.join(base, CONFIG_NAME)
+        """配置文件就在 软件目录\\config 里（和记录文件夹放一起，根目录保持干净）"""
+        return os.path.join(self._cfg_dir(), CONFIG_NAME)
 
     @staticmethod
     def _cfg_ip_modes(cfg):
@@ -15056,6 +15098,7 @@ class App:
 
     def _load_config(self):
         """读配置：期间所有变量回调都不写盘，读完再放开"""
+        self._migrate_into_config()          # 老配置还在软件目录根下的话，先搬进 config
         self._loading = True
         try:
             self._apply_config()
@@ -15143,7 +15186,6 @@ class App:
                                                "defs": [dict(d) for d in (prof.get("defs") or [])
                                                         if isinstance(d, dict)]}})
         self._spcfg_reload()
-        self.mb_sim_var.set(bool(cfg.get("mb_sim", True)))
         self._refresh_mb_summary()
         self.tcp_ip_var.set(cfg.get("tcp_ip", "192.168.1.10"))
         self.tcp_port_var.set(str(cfg.get("tcp_port", "502")))
@@ -15340,7 +15382,6 @@ class App:
             "sec_fold": {str(k): bool(v) for k, v in getattr(self, "sec_fold", {}).items()},
             "sec_order": {str(k): list(v) for k, v in getattr(self, "sec_order", {}).items()},
             "left_w": int(getattr(self, "left_w", LEFT_W)),
-            "mb_sim": bool(self.mb_sim_var.get()),
 
             "tcp_ip": self.tcp_ip_var.get(),
             "tcp_port": self.tcp_port_var.get(),
@@ -15377,7 +15418,7 @@ class App:
         """同一个软件目录只允许一个实例写记录，两个窗口一起写会把 csv 写乱"""
         if App._inst_lock is not None:
             return True
-        path = os.path.join(self._app_dir(), "运行锁.lock")
+        path = os.path.join(self._cfg_dir(), LOCK_NAME)
         try:
             f = open(path, "a+b")
         except Exception:

@@ -9,6 +9,7 @@ dist/
 *.manifest
 
 # 本机生成的配置和记录（每个人自己的数据，不进仓库）
+config/
 udp_config.json
 记录/
 _测试记录*/

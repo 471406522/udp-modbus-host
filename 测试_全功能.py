@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import traceback
+import types
 
 ctypes.windll.shcore.SetProcessDpiAwareness(2)
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -75,6 +76,107 @@ def tcp_free_port():
     p = s.getsockname()[1]
     s.close()
     return p
+
+
+def rtu_slave_reply(req, seq):
+    """按请求造一条合法 RTU 应答帧（寄存器值 = 1000 + 地址 + 序号，随轮询跳动）"""
+    if len(req) < 6:
+        return b""
+    unit, func = req[0], req[1]
+    if func in (5, 6, 15, 16):                    # 写：原帧回显当应答
+        return bytes(req)
+    start = struct.unpack(">H", req[2:4])[0]
+    cnt = struct.unpack(">H", req[4:6])[0]
+    if func in (1, 2):                            # 线圈 / 离散输入：0/1 交替
+        nbyte = (cnt + 7) // 8
+        data = bytearray(nbyte)
+        for i in range(cnt):
+            if (start + i + seq) % 2 == 0:
+                data[i // 8] |= 1 << (i % 8)
+        return uh.mb_rtu_raw(bytes([unit, func, nbyte]) + bytes(data))
+    vals = [(1000 + start + i + seq) & 0xFFFF for i in range(cnt)]
+    body = bytes([unit, func, (cnt * 2) & 0xFF]) + b"".join(struct.pack(">H", v) for v in vals)
+    return uh.mb_rtu_raw(body)
+
+
+class FakeRtuSer(object):
+    """假串口：write 后把对应应答放进缓冲，read 直接取走"""
+    seq = 0
+
+    def __init__(self, port=None, baud=9600, bytesize=8, parity="N",
+                 stopbits=1, timeout=0.3, **kw):
+        self.buf = b""
+        self.port = port
+
+    def reset_input_buffer(self):
+        self.buf = b""
+
+    def write(self, data):
+        FakeRtuSer.seq += 1
+        self.buf = rtu_slave_reply(bytes(data), FakeRtuSer.seq)
+
+    def flush(self):
+        pass
+
+    def read(self, n=256):
+        d, self.buf = self.buf[:n], self.buf[n:]
+        return d
+
+    def close(self):
+        pass
+
+
+def fake_serial_mod(cls=None):
+    return types.SimpleNamespace(Serial=cls or FakeRtuSer, PARITY_NONE="N", PARITY_EVEN="E",
+                                 PARITY_ODD="O", PARITY_MARK="M", PARITY_SPACE="S")
+
+
+class TcpSlave(threading.Thread):
+    """本机假 Modbus TCP 从站：读寄存器时按请求回数据"""
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(1)
+        self.port = self.srv.getsockname()[1]
+        self.data = list(range(1000, 1008))
+        self.count = 0
+
+    def run(self):
+        while True:
+            try:
+                conn, _ = self.srv.accept()
+            except OSError:
+                return
+            with conn:
+                while True:
+                    try:
+                        head = conn.recv(6)
+                    except OSError:
+                        break
+                    if len(head) < 6:
+                        break
+                    n = struct.unpack(">H", head[4:6])[0]
+                    body = conn.recv(n)
+                    if len(body) < n:
+                        break
+                    tid = head[:2]
+                    unit, func = body[0], body[1]
+                    start = struct.unpack(">H", body[2:4])[0]
+                    cnt = struct.unpack(">H", body[4:6])[0]
+                    self.count += 1
+                    if func in (1, 2):
+                        nbyte = (cnt + 7) // 8
+                        pdu = bytes([func, nbyte]) + bytes(nbyte)
+                    elif func in (5, 6, 15, 16):
+                        pdu = body[1:]
+                    else:
+                        vals = [(self.data[(start + i) % len(self.data)] + self.count) & 0xFFFF
+                                for i in range(cnt)]
+                        pdu = bytes([func, cnt * 2]) + b"".join(
+                            struct.pack(">H", v) for v in vals)
+                    conn.sendall(tid + struct.pack(">HHB", 0, len(pdu) + 1, unit) + pdu)
 
 
 def rules(head="TCOE,", head_hex=False, tail="0D 0A", tail_hex=True, sep=",",
@@ -757,25 +859,36 @@ def t35():
     return "RTU 4 项 / TCP 4 项，B 只给 RTU、C 只给 TCP"
 
 
-@case(36, "Modbus RTU 模拟从站轮询（多周期、数值实时跳动）")
+@case(36, "Modbus RTU 轮询（本机假串口，多周期、数值实时跳动）")
 def t36():
-    app.mb_sim_var.set(True)
-    app._set_comm("Modbus RTU")
-    app._start_mb()
-    pump(1.6)
-    mb = app.chans["mb"]
-    assert mb["frame"] > 3, "RTU 帧数太少：%d" % mb["frame"]
-    assert mb["names"] == ["A1", "A2", "B1", "B2"], mb["names"]
-    assert all(v not in ("", "—") for v in mb["vals"]), mb["vals"]
-    assert any("Serial Port TX 请求" == r[1] for r in app.stream_buf["mb"]), "报文流没有 Serial Port 的帧"
+    keep = uh.serial
+    uh.serial = fake_serial_mod()
+    try:
+        app._set_comm("Modbus RTU")
+        app._start_mb()
+        pump(1.6)
+        mb = app.chans["mb"]
+        assert mb["frame"] > 3, "RTU 帧数太少：%d" % mb["frame"]
+        assert mb["names"] == ["A1", "A2", "B1", "B2"], mb["names"]
+        assert all(v not in ("", "—") for v in mb["vals"]), mb["vals"]
+        assert any("Serial Port TX 请求" == r[1] for r in app.stream_buf["mb"]), "报文流没有 Serial Port 的帧"
+    finally:
+        uh.serial = keep
     return "%d 次轮询成功 %d，当前值 %s" % (mb["pkt"], mb["frame"], mb["vals"])
 
 
-@case(37, "Modbus TCP 模拟从站轮询（与 RTU 各跑各的）")
+@case(37, "Modbus TCP 轮询（本机假从站，与 RTU 各跑各的）")
 def t37():
+    keep = uh.serial
+    uh.serial = fake_serial_mod()
+    slave = TcpSlave()
+    slave.start()
+    app.tcp_ip_var.set("127.0.0.1")
+    app.tcp_port_var.set(str(slave.port))
     app._set_comm("Modbus TCP")
     app._start_mt()
     pump(1.4)
+    uh.serial = keep
     mt = app.chans["mt"]
     assert mt["frame"] > 2, "TCP 帧数太少：%d" % mt["frame"]
     assert mt["names"] == ["A1", "A2", "C1", "C2"], mt["names"]
@@ -842,7 +955,6 @@ def t39():
                      "bias": "0", "names": "流量,压力,温度,液位",
                      "units": "L/min,bar,℃,m", "poll": "100", "on": True, "ch": "tcp"}]
     app._refresh_mb_summary()
-    app.mb_sim_var.set(False)
     app.tcp_ip_var.set("127.0.0.1")
     app.tcp_port_var.set(str(slave.port))
     app._set_comm("Modbus TCP")
@@ -872,7 +984,6 @@ def t40():
 
 @case(41, "RTU 真串口打不开（中文提示 + 状态自动收回）")
 def t41():
-    app.mb_sim_var.set(False)
     app.com_var.set("COM99")
     app.mb_items = [{"frame": "01 03 00 00 00 02", "kind": "u16", "scale": "1",
                      "bias": "0", "names": "X1,X2", "units": ",", "poll": "200",
@@ -885,7 +996,6 @@ def t41():
     assert app.pane_state["mb"].cget("text") == "○ 未启用"
     txt = app.stat_left.cget("text")
     assert "失败" in txt or "串口" in txt, txt
-    app.mb_sim_var.set(True)
     return txt[:40]
 
 
@@ -911,7 +1021,12 @@ def t43():
          "names": "温度,湿度", "units": "℃,%", "poll": "300", "on": True, "ch": "tcp"},
     ]
     app._refresh_mb_summary()
-    app.mb_sim_var.set(True)
+    keep = uh.serial
+    uh.serial = fake_serial_mod()
+    slave43 = TcpSlave()
+    slave43.start()
+    app.tcp_ip_var.set("127.0.0.1")
+    app.tcp_port_var.set(str(slave43.port))
     app._set_comm("mb")
     app._start_mb()
     app._set_comm("mt")
@@ -938,6 +1053,7 @@ def t43():
     assert names.count("UDP 报文") == 4, names       # UDP 页这一路 4 项
     app._stop_mb()
     app._stop_mt()
+    uh.serial = keep
     return "UDP %d 帧 / RTU %d / TCP %d，五路状态 %s" % (
         u["frame"], m["frame"], t["frame"], "/".join(st))
 
@@ -2233,7 +2349,7 @@ def t60():
     return "主窗 / 悬浮窗都设成深色标题栏（DWM 属性 20 + 标题栏/文字/边框配色）"
 
 
-@case(61, "Modbus 写线圈 / 写保持寄存器 / 读线圈（帧正确 + 模拟从站执行有回执）")
+@case(61, "Modbus 写线圈 / 写保持寄存器 / 读线圈（帧正确 + 假串口执行有回执）")
 def t61():
     import udp_host as UH
 
@@ -2255,19 +2371,31 @@ def t61():
         it = app._mb_resolved()[0]
         assert len(it["names"]) == 8 and it["names"][0] == "C0", it["names"]
         assert it["resp_len"] == 6, it["resp_len"]
-        # 模拟从站（ser=None）执行写、读，结果走队列回报
-        app._wr_exec_rtu(None, "mb", {"op": "write", "kind": "coil", "slave": 1,
+        # 假串口执行写、读，结果走队列回报（队列里可能还压着上一轮的报文，挑 "wr" 那条）
+        def take_wr(timeout=3.0):
+            end = time.time() + timeout
+            while time.time() < end:
+                try:
+                    tag, d = app.q.get(timeout=0.2)
+                except Exception:
+                    continue
+                if tag == "wr":
+                    return d
+            raise AssertionError("没等到写/读回执")
+
+        fake = FakeRtuSer()
+        app._wr_exec_rtu(fake, "mb", {"op": "write", "kind": "coil", "slave": 1,
                                       "addr": 12, "values": [1], "key": "t61"})
-        tag, d = app.q.get(timeout=2)
-        assert tag == "wr" and d["ok"] and d["key"] == "t61", d
-        app._wr_exec_rtu(None, "mb", {"op": "read", "kind": "coil", "slave": 1,
+        d = take_wr()
+        assert d["ok"] and d["key"] == "t61", d
+        app._wr_exec_rtu(fake, "mb", {"op": "read", "kind": "coil", "slave": 1,
                                       "addr": 0, "num": 8})
-        tag, d = app.q.get(timeout=2)
+        d = take_wr()
         assert d["ok"] and len(d["values"]) == 8, d
     finally:
         app.mb_items = old
         app._refresh_mb_summary()
-    return "05/06/0F/10 帧与 CRC 正确；读线圈一条报文拆 8 项；模拟从站写有回执、读回 8 个值"
+    return "05/06/0F/10 帧与 CRC 正确；读线圈一条报文拆 8 项；假串口写有回执、读回 8 个值"
 
 
 @case(62, "仪表新增指示灯 / 按钮 / 可写数据卡片（亮灭判定、点击命中、点击就发写命令）")
@@ -2795,7 +2923,7 @@ def t67():
         assert app._mb_layout("tcp")[0][-4:] == ["C12", "C13", "C14", "C15"]
         r = res[0]
         p = {"names": ["C12", "C13", "C14", "C15"], "units": ["", "", "", ""],
-             "sim": True, "items": res}
+             "items": res}
         pl = app._mb_payload(time.time(), ["1", "0", "1", "0"],
                              bytes.fromhex("0101000C0004"),
                              bytes.fromhex("01010105518B"), True, "", p, r,
@@ -2953,12 +3081,12 @@ def t68():
 @case(69, "轮询跑着的时候往表里加读线圈：立刻按新表发（报文流看得到）、解析结果有 C 名称和 0/1")
 def t69():
     old_items = list(app.mb_items)
-    old_sim = bool(app.mb_sim_var.get())
+    keep = uh.serial
+    uh.serial = fake_serial_mod()
     rows_hex = []
     try:
         app._stop_mb() if (app.mb_thread and app.mb_thread.is_alive()) else None
         pump(0.2)
-        app.mb_sim_var.set(True)
         app.mb_items = [{"frame": "01 03 00 00 00 03", "kind": "u16", "scale": "0.1",
                          "bias": "0", "names": "俯仰,翻滚,首向", "units": "°,°,°",
                          "poll": "1000", "on": True, "ch": "rtu"}]
@@ -2997,7 +3125,7 @@ def t69():
                 app._stop_mb()
         except Exception:
             pass
-        app.mb_sim_var.set(old_sim)
+        uh.serial = keep
         app.mb_items = old_items
         app._after_mb_items_changed()
         pump(0.2)
@@ -4258,7 +4386,7 @@ def t96():
     return "全关时解析结果为空，原始报文仍进报文流与缓存"
 
 
-@case(97, "报文流顶行：挤成两行时按钮左端与第一颗胶囊对齐，够宽时按钮回到右侧")
+@case(97, "报文流顶行：胶囊和按钮永远同一行、上沿齐平（窄了胶囊自己减列，按钮不挪到下一行）")
 def t97():
     app._set_comm("udp")
     pump(0.2)
@@ -4266,29 +4394,32 @@ def t97():
     pump(0.3)
     geo = app.root.geometry()
     st = app._shead
-    chip = st["crow"].winfo_children()[0].winfo_children()[0]
+    strip = st["crow"].winfo_children()[0]
+    chip = strip.winfo_children()[0]
 
-    app.root.geometry("1327x900+0+0")          # 右栏放不下一行：按钮单独一行
-    pump(1.0)
-    assert st["wide"] is False, "这个宽度应该排成两行"
-    assert abs(chip.winfo_rootx() - st["btns"].winfo_rootx()) <= 1, (
-        "按钮没跟第一颗胶囊左对齐：胶囊 %d / 按钮 %d"
-        % (chip.winfo_rootx(), st["btns"].winfo_rootx()))
-    # 第一个控件就是 HEX/ASCII 那一组，不是靠右推过去的
-    first = st["btns"].winfo_children()[0]
-    assert first is app.stream_fmt_btns["HEX"].master, "按钮顺序变了"
-    assert abs(first.winfo_rootx() - chip.winfo_rootx()) <= 1, (
-        first.winfo_rootx(), chip.winfo_rootx())
+    for w, h in ((1240, 818), (1400, 900), (1800, 900)):    # 默认尺寸 / 再窄些 / 很宽
+        app.root.geometry("%dx%d+0+0" % (w, h))
+        pump(1.0)
+        assert st["btns"].winfo_rooty() == chip.winfo_rooty(), (
+            "%dx%d：按钮没和胶囊上沿齐平（胶囊 %d / 按钮 %d）"
+            % (w, h, chip.winfo_rooty(), st["btns"].winfo_rooty()))
+        assert app.stream_fmt_btns["HEX"].master.winfo_rooty() == chip.winfo_rooty(), (
+            "HEX/ASCII 那一组没齐平")
+        assert app.pause_btn.winfo_rooty() == chip.winfo_rooty(), "暂停接收没齐平"
+        assert st["btns"].winfo_rootx() > chip.winfo_rootx(), "按钮应该在右边"
+        # 按钮不许溢出到窗口右边外
+        assert (st["btns"].winfo_rootx() + st["btns"].winfo_width()
+                <= app.root.winfo_rootx() + app.root.winfo_width() + 1), "按钮被挤出窗口"
+        # 胶囊都要落在自己那块地里，不被按钮盖住
+        cw = st["crow"].winfo_width()
+        for c in strip.winfo_children():
+            assert c.winfo_x() + c.winfo_width() <= cw + 2, (
+                "%dx%d：胶囊 %s 超出胶囊区（%d > %d）"
+                % (w, h, getattr(c, "_src", "?"), c.winfo_x() + c.winfo_width(), cw))
 
-    app.root.geometry("1800x900+0+0")          # 够宽：胶囊和按钮同一行，按钮在右边
-    pump(1.0)
-    assert st["wide"] is True, "这么宽应该在同一行"
-    assert st["btns"].winfo_rootx() > chip.winfo_rootx(), (
-        "同一行时按钮不该跑到胶囊左边")
-
-    app.root.geometry(geo or "1327x900+0+0")
+    app.root.geometry(geo or "1240x818+0+0")
     pump(0.6)
-    return "两行时左端对齐；一行时仍靠右"
+    return "三种宽度下按钮都和第一颗胶囊同一行、上沿齐平"
 
 
 @case(98, "端口配置：标准报文按表轮询 + 多口同时收按端口分列")
@@ -4817,7 +4948,7 @@ def t104():
     return "按来源筛、新来源实时进下拉、来源消失自动退回全部"
 
 
-@case(105, "报文流「协议」列：Serial Port 页只写协议名；按钮那排跟胶囊行距一样")
+@case(105, "报文流「协议」列：Serial Port 页只写协议名；按钮那排和第一行胶囊上沿齐平")
 def t105():
     app.page_var.set(uh.PAGE_NAME["mb"])
     app._on_page_pick()
@@ -4851,17 +4982,30 @@ def t105():
     pump(0.3)
     v = app.stream_tree.item(app.stream_tree.get_children()[0], "values")
     assert str(v[list(app.stream_tree["columns"]).index("proto")]) == "UDP 报文", v
-    # 行距：胶囊上下各 CHIP_ROW_GAP/2，按钮那排上边留 CHIP_ROW_GAP
+    # 顶行排版：第一行胶囊上边不留空，按钮那排和第一行胶囊上沿齐平
     gap = uh.CHIP_ROW_GAP
     strip = app._shead["crow"].winfo_children()[0]      # 胶囊都在这条 strip 里
     chips = [w for w in strip.winfo_children() if w.grid_info()]
     assert chips, "顶行胶囊没找到"
-    for c in chips[:4]:
-        assert int(c.grid_info()["pady"]) == gap // 2, c.grid_info()
-    pady = app._shead["btns"].pack_info()["pady"] or 0
-    bp = pady[0] if isinstance(pady, tuple) else pady
-    assert int(bp) == gap, (pady, gap)
-    return "协议列：MODBUS RTU / ASCII、UDP 报文；胶囊行距 %d、按钮行距 %d" % (gap, bp)
+
+    def _pady(c):
+        v = c.grid_info().get("pady") or 0
+        if isinstance(v, str):
+            v = v.replace("{", " ").replace("}", " ").split()
+        if isinstance(v, (list, tuple)):
+            return int(v[0]), int(v[-1])
+        return int(v), int(v)
+
+    rows = sorted({int(c.grid_info()["row"]) for c in chips})
+    for c in chips:
+        top, bot = _pady(c)
+        if int(c.grid_info()["row"]) == rows[0]:
+            assert top == 0, ("第一行胶囊不该留上间距", c._src, top)
+        assert bot == gap // 2, ("胶囊下间距不对", c._src, bot)
+    assert app._shead["btns"].winfo_rooty() == chips[0].winfo_rooty(), (
+        "按钮那排没和第一行胶囊齐平：%d / %d"
+        % (app._shead["btns"].winfo_rooty(), chips[0].winfo_rooty()))
+    return "协议列：MODBUS RTU / ASCII、UDP 报文；胶囊行距 %d、按钮上沿齐平" % gap
 
 
 @case(106, "端口设置：解析方式列 4 行带滚动条，勾 RTU / ASCII 弹各自的配置窗，ASCII 参数在弹窗里")
@@ -5096,6 +5240,129 @@ def t108():
         app._sp_th = old_sp or {}
         app._update_run_state(); pump(0.2)
     return "UDP 页只写 UDP，串口页只写 Serial Port，停了自己说未监听"
+
+
+@case(109, "配置 / 记录 / 运行锁都进 软件目录\\config（老位置自动搬进来，根目录不再生文件）")
+def t109():
+    d = app._cfg_dir()
+    assert d == os.path.join(uh.App._app_dir(), uh.CFG_DIR_NAME), d
+    assert os.path.basename(d) == "config" and os.path.isdir(d), d
+    assert app._config_path() == os.path.join(d, uh.CONFIG_NAME), app._config_path()
+    keep = app.rec_path_var.get()
+    try:
+        app.rec_path_var.set("")
+        assert app._rec_root() == os.path.join(d, uh.REC_DIR_NAME), app._rec_root()
+        assert app._rec_dir_text().endswith("config\\" + uh.REC_DIR_NAME), app._rec_dir_text()
+        app._ensure_rec_files()
+        files = os.listdir(app._rec_root())
+        assert any(f.endswith(".csv") for f in files), files
+    finally:
+        app.rec_path_var.set(keep)
+        app._refresh_rec_dir()
+
+    old = uh.App._app_dir
+    tmp = os.path.join(HERE, "_迁移测试")
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(os.path.join(tmp, uh.REC_DIR_NAME), exist_ok=True)
+    with open(os.path.join(tmp, uh.CONFIG_NAME), "w", encoding="utf-8") as fp:
+        fp.write("{}")
+    with open(os.path.join(tmp, uh.LOCK_NAME), "w", encoding="utf-8") as fp:
+        fp.write("")
+    uh.App._app_dir = staticmethod(lambda: tmp)
+    try:
+        uh.App._migrate_into_config()
+        assert os.path.isfile(os.path.join(tmp, "config", uh.CONFIG_NAME)), os.listdir(tmp)
+        assert os.path.isdir(os.path.join(tmp, "config", uh.REC_DIR_NAME)), os.listdir(tmp)
+        assert not os.path.exists(os.path.join(tmp, uh.CONFIG_NAME))
+        assert not os.path.exists(os.path.join(tmp, uh.LOCK_NAME)), "老运行锁没清走"
+        uh.App._migrate_into_config()               # 再跑一次也不重复搬、不报错
+        cfg = os.listdir(os.path.join(tmp, "config"))
+        assert cfg.count(uh.CONFIG_NAME) == 1, cfg
+        # 两边都有「记录」文件夹时：老位置剩下的并进去（同名不覆盖），空壳删掉
+        os.makedirs(os.path.join(tmp, uh.REC_DIR_NAME), exist_ok=True)
+        for nm in ("老.csv", "数据记录_UDP.csv"):
+            with open(os.path.join(tmp, uh.REC_DIR_NAME, nm), "w", encoding="utf-8") as fp:
+                fp.write("x")
+        with open(os.path.join(tmp, "config", uh.REC_DIR_NAME, "数据记录_UDP.csv"),
+                  "w", encoding="utf-8") as fp:
+            fp.write("new")
+        uh.App._migrate_into_config()
+        rec = os.listdir(os.path.join(tmp, "config", uh.REC_DIR_NAME))
+        assert "老.csv" in rec, rec
+        assert "_旧" in rec and os.path.isfile(
+            os.path.join(tmp, "config", uh.REC_DIR_NAME, "_旧", "数据记录_UDP.csv")), rec
+        assert not os.path.exists(os.path.join(tmp, uh.REC_DIR_NAME)), "老记录空壳没删"
+        with open(os.path.join(tmp, "config", uh.REC_DIR_NAME, "数据记录_UDP.csv"),
+                  encoding="utf-8") as fp:
+            assert fp.read() == "new", "同名文件被老文件覆盖了"
+    finally:
+        uh.App._app_dir = old
+        shutil.rmtree(tmp, ignore_errors=True)
+    return "config 里放 udp_config.json / 记录 / 运行锁.lock；根目录的老配置与老记录首次启动自动搬进去"
+
+
+@case(110, "软件名 多协议上位机（标题不带版本号）+ 记录文件叫 数据记录_Serial.csv（老的 RTU / Serial Port 自动并过来）")
+def t110():
+    title = app.root.title()
+    assert title == uh.APP_NAME == "多协议上位机", title
+    assert "v1." not in title and uh.APP_VER not in title, title
+    # 顶栏不再重复画软件名（只留窗口标题栏那一处）
+    dups = []
+
+    def _walk(w):
+        for c in w.winfo_children():
+            try:
+                if isinstance(c, uh.tk.Label) and c.cget("text") == uh.APP_NAME:
+                    dups.append(c)
+            except Exception:
+                pass
+            _walk(c)
+    _walk(app.root)
+    assert not dups, "顶栏还画着软件名"
+    assert os.path.basename(app._rec_file_of("mb")) == "数据记录_Serial.csv", app._rec_file_of("mb")
+    for src, lab in (("udp", "UDP"), ("mt", "TCP"), ("can", "CAN"),
+                     ("tcpc", "TCP客户端"), ("tcps", "TCP服务端")):
+        want = "数据记录_%s.csv" % lab
+        assert os.path.basename(app._rec_file_of(src)) == want, app._rec_file_of(src)
+
+    tmp = os.path.join(HERE, "_改名测试")
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp, exist_ok=True)
+    old = os.path.join(tmp, "数据记录_RTU.csv")
+    with open(old, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["时间", "俯仰（°）"])
+        w.writerow(["2026-12-22 10:00:00", "1.5"])
+    keep = app.rec_path_var.get()
+    try:
+        app._rec_close_all()
+        app.rec_path_var.set(tmp)
+        app._ensure_rec_files()
+        new = os.path.join(tmp, "数据记录_Serial.csv")
+        assert not os.path.exists(old), "老 RTU 文件没改名"
+        assert os.path.isfile(new), os.listdir(tmp)
+        with open(new, encoding="utf-8-sig", newline="") as f:
+            rows = [r for r in csv.reader(f) if r]
+        assert rows[0][0] == "时间", rows[0]
+        assert any(r and r[0] == "2026-12-22 10:00:00" for r in rows[1:]), rows
+        # 两边都有时：老文件按列名并进新表再删掉
+        with open(os.path.join(tmp, "数据记录_Serial Port.csv"), "w",
+                  encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["时间", "俯仰（°）"])
+            w.writerow(["2026-12-22 11:00:00", "2.5"])
+        app._ensure_rec_files()
+        assert not os.path.exists(os.path.join(tmp, "数据记录_Serial Port.csv")), "老的 Serial Port 没并掉"
+        with open(new, encoding="utf-8-sig", newline="") as f:
+            rows = [r for r in csv.reader(f) if r]
+        assert any(r and r[0] == "2026-12-22 11:00:00" for r in rows[1:]), rows
+    finally:
+        app._rec_close_all()
+        app.rec_path_var.set(keep)
+        app._refresh_rec_dir()
+        app._ensure_rec_files()
+        shutil.rmtree(tmp, ignore_errors=True)
+    return "标题 多协议上位机；记录文件 数据记录_Serial.csv；老 RTU / Serial Port 文件自动改名或并表"
 
 
 @case(51, "关窗收尾（存盘不抛异常、线程全停）")

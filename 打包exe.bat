@@ -1,20 +1,19 @@
 @echo off
-chcp 65001 >nul
 cd /d "%~dp0"
 echo ============================================
-echo  æ‰“åŒ… UDP/Modbus æŠ¥æ–‡è§£æä¸Šä½æœº  -^>  dist\æŠ¥æ–‡è§£æä¸Šä½æœº.exe
+echo  ´ò°ü ¶àĞ­ÒéÉÏÎ»»ú  -^>  dist\¶àĞ­ÒéÉÏÎ»»ú.exe
 echo ============================================
 set PY=C:\Users\47140\AppData\Local\Programs\Python\Python315\python.exe
 if not exist "%PY%" set PY=python
 "%PY%" -m pip install --quiet pyinstaller pyserial pillow
-"%PY%" -m PyInstaller --noconfirm --clean --onefile --windowed --icon "æŠ¥æ–‡è§£æä¸Šä½æœº.ico" --add-data "æŠ¥æ–‡è§£æä¸Šä½æœº.ico;." --name "æŠ¥æ–‡è§£æä¸Šä½æœº" udp_host.py
+"%PY%" -m PyInstaller --noconfirm --clean --onefile --windowed --icon "±¨ÎÄ½âÎöÉÏÎ»»ú.ico" --add-data "±¨ÎÄ½âÎöÉÏÎ»»ú.ico;." --name "¶àĞ­ÒéÉÏÎ»»ú" udp_host.py
 if errorlevel 1 (
     echo.
-    echo æ‰“åŒ…å¤±è´¥ï¼Œè¯·æŠŠä¸Šé¢çš„æŠ¥é”™å‘ç»™å¼€å‘ã€‚
+    echo ´ò°üÊ§°Ü£¬Çë°ÑÉÏÃæµÄ±¨´í·¢¸ø¿ª·¢¡£
     pause
     exit /b 1
 )
 echo.
-echo æ‰“å®Œæ”¶å·¥ï¼šdist\æŠ¥æ–‡è§£æä¸Šä½æœº.exe
-echo é¦–æ¬¡å¯åŠ¨è¦ 5 ç§’å·¦å³ï¼ˆè§£å‹åˆ°ä¸´æ—¶ç›®å½•ï¼‰ï¼Œä¹‹åæ¯æ¬¡ä¹Ÿä¸€æ ·ï¼Œå±æ­£å¸¸ã€‚
+echo ´òÍêÊÕ¹¤£ºdist\¶àĞ­ÒéÉÏÎ»»ú.exe
+echo Ê×´ÎÆô¶¯Òª 5 Ãë×óÓÒ£¨½âÑ¹µ½ÁÙÊ±Ä¿Â¼£©£¬Ö®ºóÃ¿´ÎÒ²Ò»Ñù£¬ÊôÕı³£¡£
 pause
