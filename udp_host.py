@@ -36,7 +36,7 @@ from tkinter import ttk, messagebox, filedialog, simpledialog
 import udp_parser as up
 
 APP_NAME = "多协议上位机"      # 软件名：窗口标题、顶栏品牌字都用它（标题上不挂版本号）
-APP_VER = "1.3.23"          # 内部版本号：只用于 README / 发布，界面不显示
+APP_VER = "1.3.24"          # 内部版本号：只用于 README / 发布，界面不显示
 # 默认开窗的客户区大小（物理像素）：开窗量出来就是 2484x1700（含标题栏和边框）。
 # 高 DPI 屏上这个进程拿到的坐标是"逻辑像素"，实际除以缩放比再用，见 App._def_size()。
 TARGET_W, TARGET_H = 2480, 1636
@@ -15208,12 +15208,15 @@ class App:
         # S7 只填机架 / 槽位；DB 号、读取区域（DB/M/I/Q）在每条读取项里选，不在这儿重复
         "s7": (("rack", "机架（0）", "0"), ("slot", "槽位（1）", "1")),
         "mc3e": (("net", "网络号（0）", "0"), ("pc", "PC 号（FF）", "FF"),
-                 ("io", "目标 IO（03FF）", "03FF"), ("station", "站号（0）", "0")),
+                 ("io", "目标 IO（03FF）", "03FF"), ("station", "站号（0）", "0"),
+                 ("trans", "传输", "自动", ["自动", "TCP", "UDP"])),
         "mc4e": (("net", "网络号（0）", "0"), ("pc", "PC 号（FF）", "FF"),
                  ("io", "目标 IO（03FF）", "03FF"), ("station", "站号（0）", "0"),
-                 ("serial", "序列号（1）", "1")),
+                 ("serial", "序列号（1）", "1"),
+                 ("trans", "传输", "自动", ["自动", "TCP", "UDP"])),
         "mc1e": (("net", "网络号（0）", "0"), ("pc", "PC 号（FF）", "FF"),
-                 ("io", "目标 IO（03FF）", "03FF"), ("station", "站号（0）", "0")),
+                 ("io", "目标 IO（03FF）", "03FF"), ("station", "站号（0）", "0"),
+                 ("trans", "传输", "自动", ["自动", "TCP", "UDP"])),
         "invt": (("unit", "单元号（1）", "1"), ("func", "功能码（3）", "3")),
         "xinje": (("unit", "单元号（1）", "1"), ("func", "功能码（3）", "3")),
         "ua": (("user", "用户名", ""), ("pwd", "密码", ""),
@@ -15521,16 +15524,23 @@ class App:
                 w.destroy()
             par_vars.clear()
             cur = par_bank.get(dev["proto"], {})
-            rows = [("IP / 主机", v_ip), ("端口", v_port)]
-            for key, label, dv in self.IND_FIELDS.get(dev["proto"], ()):
+            rows = [("IP / 主机", v_ip, None), ("端口", v_port, None)]
+            for spec in self.IND_FIELDS.get(dev["proto"], ()):
+                key, label, dv = spec[0], spec[1], spec[2]
+                opts = list(spec[3]) if len(spec) > 3 else None
                 var = tk.StringVar(value=str(cur.get(key, dv)))
                 par_vars[key] = var
-                rows.append((label, var))
+                rows.append((label, var, opts))
             # 两列并排：几行参数只占一半高度，屏幕矮也放得下
-            for i, (label, var) in enumerate(rows):
+            for i, (label, var, opts) in enumerate(rows):
                 r, c = divmod(i, 2)
                 tk.Label(conn, text=label, bg=PANEL, fg=SUBTEXT, font=SMALL).grid(
                     row=r, column=c * 3, sticky="w", pady=2)
+                if opts:                 # 固定几选一的用下拉，省得手打错（传输 TCP/UDP）
+                    ttk.Combobox(conn, textvariable=var, values=opts, state="readonly",
+                                 width=18, font=SMALL).grid(
+                        row=r, column=c * 3 + 1, sticky="w", padx=(6, 16), pady=2)
+                    continue
                 ttk.Entry(conn, textvariable=var, font=MONO, width=20).grid(
                     row=r, column=c * 3 + 1, sticky="w", padx=(6, 16), pady=2)
             if dev["proto"] == "ua":
@@ -15921,12 +15931,28 @@ class App:
         last = ["—"] * len(names)
         ua = None
         sock = None
+        udp = None                      # 三菱 MC 走 UDP 时用这个（Q / L / iQ-R 出厂默认就是 UDP）
         try:
             if proto == "ua":
                 url = par.get("url") or "opc.tcp://%s:%d" % (host, port or 4840)
                 ua = ip.UaSession(url, par.get("user", ""), par.get("pwd", "")).connect()
             else:
-                sock = socket.create_connection((host, port or 102), timeout=2.5)
+                mc = proto in ("mc3e", "mc4e", "mc1e")
+                trans = str(par.get("trans") or "自动").strip().upper() if mc else "TCP"
+                if mc and trans.startswith("UDP"):
+                    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    udp.settimeout(2.5)
+                    udp.connect((host, int(port or 5000)))
+                else:
+                    try:
+                        sock = socket.create_connection((host, port or 102), timeout=2.5)
+                    except OSError:
+                        # 「自动」：TCP 连不上就按 UDP 再试一次（很多仿真器 / Q 系列只听 UDP）
+                        if not (mc and trans.startswith("自动")):
+                            raise
+                        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                        udp.settimeout(2.5)
+                        udp.connect((host, int(port or 5000)))
                 if proto == "s7":
                     try:
                         rack = int(float(par.get("rack") or 0))
@@ -15949,6 +15975,12 @@ class App:
                         raise ValueError("PLC 没应 ISO-on-TCP 握手（机架 %s / 槽位 %s 对不对、"
                                          "端口是不是 102、PLC 是不是在 RUN）" % (rack, slot))
             st["connected"] = True
+            if udp is not None and not st.get("udp_noted"):
+                st["udp_noted"] = True
+                self._ui_q.put((self._stream_add,
+                                ("ind", self._ms_stamp(),
+                                 "· %s 走 UDP %s:%d" % (pname, host, int(port or 5000)),
+                                 b"", True, pname)))
             due = [time.time() for _ in items]
             s7_ref = 0
             while not stop.is_set():
@@ -16022,14 +16054,25 @@ class App:
                                                  self._ind_mb_addr(it.get("addr")),
                                                  int(it.get("count") or 1),
                                                  self._ind_item_func(it, par))
-                        sock.sendall(req)
-                        resp = sock.recv(4096)
+                        n_it = int(it.get("count") or 1)
+                        is_bit = str(it.get("dev") or "D").upper() in ip.MC_BIT_DEV
+                        if udp is not None:
+                            udp.send(req)
+                            try:
+                                resp = udp.recv(4096)
+                            except socket.timeout:
+                                raise ConnectionError(
+                                    "UDP 没回应（%s:%s 的 UDP 端口 / 站号对不对）"
+                                    % (host, int(port or 5000)))
+                        else:
+                            sock.sendall(req)
+                            resp = sock.recv(4096)
                         if not resp:
                             raise ConnectionError("设备断开了连接（没收到应答）")
                         if proto in ("mc3e", "mc4e"):
-                            got = ip.mc_parse(resp, int(it.get("count") or 1))
+                            got = ip.mc_parse(resp, n_it, is_bit)
                         elif proto == "mc1e":
-                            got = ip.mc1e_parse(resp, int(it.get("count") or 1))
+                            got = ip.mc1e_parse(resp, n_it, is_bit)
                         else:
                             got = ip.mb_tcp_parse(resp, int(it.get("count") or 1),
                                                   self._ind_item_func(it, par))
@@ -16100,6 +16143,11 @@ class App:
             if sock is not None:
                 try:
                     sock.close()
+                except Exception:
+                    pass
+            if udp is not None:
+                try:
+                    udp.close()
                 except Exception:
                     pass
 

@@ -1101,6 +1101,53 @@ st16 = app._sp_state.get("COM_TEST") or {}
 ok("串口 FX 的 16 位字序 BADC 生效（D0=0x0001 → 256）", st16.get("vals", [])[:1] == ["256"],
    st16.get("vals"))
 
+# ---------- 4.5 三菱 MC 帧：字节序 / 起始软元件顺序 / 位软元件 ----------
+def _mc_resp(data, frame="3E", serial=1):
+    """按 MC 3E / 4E 响应格式拼一帧：副头部 + 网络/PC/IO/站号 + 长度 + 结束代码 + 数据"""
+    body = b"\x00\x00" + bytes(data)        # 结束代码 0
+    if frame == "4E":
+        head = b"\xD4\x00" + ip._le16(serial) + b"\x00\x00"
+    else:
+        head = b"\xD0\x00"
+    head += bytes((0x00, 0xFF, 0xFF, 0x03, 0x00))
+    return head + ip._le16(len(body)) + body
+
+
+# 期望值全部取自 3E 仿真器（UDP 5001）实抓报文
+mc_req = ip.mc3e_read("D", 100, 2)
+ok("MC 3E 读 D100×2 的请求帧和实抓一致（小端 + 地址 3 字节在前）",
+   ip.hexs(mc_req) == "50 00 00 FF FF 03 00 0C 00 10 00 01 04 00 00 64 00 00 A8 02 00",
+   ip.hexs(mc_req))
+ok("MC 3E 响应按小端切字（D100=0x04D2=1234、D101=0）",
+   ip.mc_parse(_mc_resp([0xD2, 0x04, 0x00, 0x00]), 2) == [1234, 0],
+   ip.mc_parse(_mc_resp([0xD2, 0x04, 0x00, 0x00]), 2))
+# 仿真器一个点回一个 16 位字：点 0 = 1、点 6 = 1
+ok("MC 位软元件给 0/1（一点一字，第 0、6 点为 1）",
+   ip.mc_parse(_mc_resp([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]), 8, True) ==
+   [1, 0, 0, 0, 0, 0, 1, 0],
+   ip.mc_parse(_mc_resp([1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]), 8, True))
+ok("MC 真机 4 位一点也能解（0x10 → 第 0 点开、第 1 点关）",
+   ip.mc_parse(_mc_resp([0x10]), 2, True) == [1, 0],
+   ip.mc_parse(_mc_resp([0x10]), 2, True))
+ok("MC 4E 响应（D4 开头，多 4 字节）也能解",
+   ip.mc_parse(_mc_resp([0x2A, 0x00, 0x00, 0x00], frame="4E"), 2) == [42, 0],
+   ip.mc_parse(_mc_resp([0x2A, 0x00, 0x00, 0x00], frame="4E"), 2))
+ok("MC 4E 请求帧带序列号且小端",
+   ip.hexs(ip.mc3e_read("D", 0, 2, frame="4E", serial=1)) ==
+   "54 00 01 00 00 00 00 FF FF 03 00 0C 00 10 00 01 04 00 00 00 00 00 A8 02 00",
+   ip.hexs(ip.mc3e_read("D", 0, 2, frame="4E", serial=1)))
+bad = b"\xD0\x00" + bytes((0x00, 0xFF, 0xFF, 0x03, 0x00)) + ip._le16(2) + b"\x5B\xC0"
+try:
+    ip.mc_parse(bad, 2)
+    err_txt = ""
+except ValueError as e:
+    err_txt = str(e)
+ok("MC 错误码 0xC05B 能翻成人话", "0xC05B" in err_txt and "软元件" in err_txt, err_txt)
+mc_f = [f[0] for f in app.IND_FIELDS.get("mc3e", ())]
+ok("三菱连接参数里有「传输」可选 TCP/UDP",
+   "trans" in mc_f and list(app.IND_FIELDS["mc3e"][mc_f.index("trans")][3]) == ["自动", "TCP", "UDP"],
+   app.IND_FIELDS.get("mc3e"))
+
 # ---------- 5. 存盘 / 读回 ----------
 app._save_config()
 raw = io.open(os.path.join(HERE, "config", "udp_config.json"), encoding="utf-8").read()

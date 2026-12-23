@@ -17,6 +17,25 @@ def _u24(v):
     return bytes(((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF))
 
 
+def _le16(v):
+    """MC / Modbus 数据段都是小端，不能用上面那两个大端助手"""
+    return struct.pack("<H", v & 0xFFFF)
+
+
+def _le24(v):
+    v &= 0xFFFFFF
+    return bytes((v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF))
+
+
+def words_le(data, n):
+    """按小端切 16 位字：D0 = 0x002A 在报文里是 2A 00"""
+    out = []
+    for i in range(n):
+        if 2 * i + 1 < len(data):
+            out.append(data[2 * i] | (data[2 * i + 1] << 8))
+    return out
+
+
 def hexs(b):
     return " ".join("%02X" % x for x in bytes(b or b""))
 
@@ -204,37 +223,60 @@ def _mc_head(dev, sub=0x0401):
 
 
 def mc3e_read(dev="D", addr=0, count=1, station=0, net=0, pc=0xFF, io=0x03FF,
-              frame="3E", serial=1):
+              frame="3E", serial=1, timer=0x0010):
+    """MC 3E / 4E 二进制批量读（指令 0401）
+
+    副头部(2) 网络号 PC号 目标模块IO(2) 站号 请求数据长度(2)
+    ｜ 监视定时器(2) 指令(2) 子指令(2) 起始软元件(4) 点数(2)
+    整帧小端；起始软元件是「地址 3 字节小端 + 软元件代码 1 字节」（以前把代码放前面、
+    字节序也按大端发，真机 / 仿真器一律回错误码，所以一条都读不到）
+    """
     code, _is_bit, cmd = _mc_head(dev)
-    body = _u16(0x0000) + _u16(cmd) + _u16(0x0000) + bytes((code,)) + _u24(int(addr)) + _u16(count)
+    body = _le16(timer) + _le16(cmd) + _le16(0x0000) + _le24(int(addr)) \
+        + bytes((code,)) + _le16(count)
     if str(frame).upper() == "4E":
-        head = bytes((0x54, 0x00)) + _u16(serial) + _u16(0x0000) \
+        head = bytes((0x54, 0x00)) + _le16(serial) + _le16(0x0000) \
             + bytes((net & 0xFF, pc & 0xFF, io & 0xFF, (io >> 8) & 0xFF, station & 0xFF))
     else:
         head = bytes((0x50, 0x00)) \
             + bytes((net & 0xFF, pc & 0xFF, io & 0xFF, (io >> 8) & 0xFF, station & 0xFF))
-    return head + _u16(len(body)) + body
+    return head + _le16(len(body)) + body
 
 
-def mc_parse(resp, count=1):
-    """3E / 4E 响应（D0 00 ...）：取数据段，字按 16 位、位按 1 位"""
+MC_ERR = {0xC050: "指令不对", 0xC051: "子指令不对", 0xC052: "软元件代码不对",
+          0xC053: "点数不对", 0xC056: "点数超了", 0xC058: "地址不对",
+          0xC059: "指令 / 子指令组合不支持", 0xC05B: "软元件代码不对（起始软元件 4 字节写错）",
+          0xC05C: "请求内容有问题", 0xC05F: "请求报文长度不对", 0xC061: "请求数据长度和实际不符",
+          0xC0B5: "站号不对", 0xC201: "远程口令错"}
+
+
+def mc_parse(resp, count=1, is_bit=False):
+    """3E / 4E 响应（D0 00 …）：结束代码 2 字节小端，数据段按小端切字
+
+    is_bit=True 时返回 0 / 1：真机是「4 位一个点」（先高后低）的位串，
+    但不少仿真器一个点直接回一个字，两种都认。
+    """
     b = bytes(resp or b"")
     if len(b) < 11 or b[0] not in (0xD0, 0xD4):
         raise ValueError("不是 MC 响应（%s）" % hexs(b[:12]))
-    err = b[9] if b[0] == 0xD4 else b[9]
     if b[0] == 0xD4:                    # 4E：多 4 字节（序列号 + 保留）
-        err = b[13]
+        err = b[13] | (b[14] << 8)
         data = b[15:]
     else:
-        err = b[9]
+        err = b[9] | (b[10] << 8)
         data = b[11:]
     if err:
-        raise ValueError("MC 返回错误 0x%02X" % err)
-    if len(data) >= 2 and count and len(data) <= 2 * count + 1:
-        cand = (data[0] << 8) | data[1]
-        if cand == 2 * count and len(data) == 2 + 2 * count:
-            data = data[2:]
-    return words_from(data, count)
+        raise ValueError("MC 返回错误 0x%04X（%s）" % (err, MC_ERR.get(err, "看 PLC 手册的错误码表")))
+    if not is_bit:
+        return words_le(data, count)
+    if len(data) >= 2 * count:          # 一个点一个字（仿真器常见）
+        return [1 if (data[2 * i] or data[2 * i + 1]) else 0 for i in range(count)]
+    out = []
+    for i in range(count):              # 真机：一字节两个点，高位在前
+        byte = data[i // 2] if i // 2 < len(data) else 0
+        nib = (byte >> 4) if i % 2 == 0 else (byte & 0x0F)
+        out.append(1 if nib else 0)
+    return out
 
 
 def mc1e_read(dev="D", addr=0, count=1, station=0, net=0, pc=0xFF, io=0x03FF, ascii_frame=False):
@@ -242,18 +284,16 @@ def mc1e_read(dev="D", addr=0, count=1, station=0, net=0, pc=0xFF, io=0x03FF, as
     code, _is_bit, cmd = _mc_head(dev)
     if ascii_frame:
         head = "500000FF03FF00"
-        body = "%04X%04X%s%06X%04X" % (0x0401 if _is_bit else 0x0401, 0x0000, "%02X" % code,
-                                      int(addr), count)
-        n = len(body) // 2
-        s = "%s%04X%s" % (head, n, body)
+        body = "0401" + "0000" + "%06X" % int(addr) + "%02X" % code + "%04X" % count
+        s = "%s%04X%s" % (head, len(body) // 2, body)
         return (s + "\r\n").encode("ascii")
-    body = _u16(cmd) + _u16(0x0000) + bytes((code,)) + _u24(int(addr)) + _u16(count)
+    body = _le16(cmd) + _le16(0x0000) + _le24(int(addr)) + bytes((code,)) + _le16(count)
     head = bytes((0x50, 0x00)) + bytes((station & 0xFF, net & 0xFF, pc & 0xFF,
                                         io & 0xFF, (io >> 8) & 0xFF, station & 0xFF))
-    return head + _u16(len(body)) + body
+    return head + _le16(len(body)) + body
 
 
-def mc1e_parse(resp, count=1):
+def mc1e_parse(resp, count=1, is_bit=False):
     b = bytes(resp or b"")
     if len(b) < 9 or b[0] != 0xD0:
         raise ValueError("不是 MC 1E 响应（%s）" % hexs(b[:12]))
@@ -261,9 +301,15 @@ def mc1e_parse(resp, count=1):
     if err:
         raise ValueError("MC 1E 返回错误 0x%02X" % err)
     data = b[9:]
-    if len(data) >= 2 and ((data[0] << 8) | data[1]) == 2 * count and len(data) == 2 + 2 * count:
-        data = data[2:]
-    return words_from(data, count)
+    if not is_bit:
+        return words_le(data, count)
+    if len(data) >= 2 * count:
+        return [1 if (data[2 * i] or data[2 * i + 1]) else 0 for i in range(count)]
+    out = []
+    for i in range(count):
+        byte = data[i // 2] if i // 2 < len(data) else 0
+        out.append(1 if ((byte >> 4) if i % 2 == 0 else (byte & 0x0F)) else 0)
+    return out
 
 
 # ---------------- 汇川 Easy / 信捷 XD（Modbus TCP 帧） ----------------
