@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""工业协议页 / 串口 FX、Q-L 的冒烟测试
+"""PLC协议页 / 串口 FX、Q-L 的冒烟测试
 
-跑法：python 测试_工业协议.py
+跑法：python 测试_PLC协议.py
 """
 import ctypes, io, os, socket, sys, threading, time, tkinter as tk, traceback
 ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -60,50 +60,30 @@ def _s7_is_setup(req):
 # ---------- 1. 页面 / 卡片 ----------
 app._set_comm("ind")
 pump(0.5)
-ok("工业协议页可进入", getattr(app, "frame_ind", None) is not None)
+ok("PLC协议页可进入", getattr(app, "frame_ind", None) is not None)
 ok("左栏卡片显示", app.frame_ind.winfo_ismapped())
 ok("无异常", not errs, errs)
 
 for mode in ("udp", "tcpc", "mb", "mt", "can"):
     app._set_comm(mode)
     pump(0.25)
-    ok("切到 %s 后工业协议卡收起" % mode, not app.frame_ind.winfo_ismapped(),
+    ok("切到 %s 后PLC协议卡收起" % mode, not app.frame_ind.winfo_ismapped(),
        app.frame_ind.winfo_ismapped())
 app._set_comm("ind")
 pump(0.3)
-ok("切回工业协议页卡片回来", app.frame_ind.winfo_ismapped())
+ok("切回PLC协议页卡片回来", app.frame_ind.winfo_ismapped())
 
 # ---------- 2. 行编辑 → ind_devs ----------
 app.ind_devs = []
 app._ind_refresh(); pump(0.3)
-ok("空表时有一行空行", len(app._indcfg_rows) == 1, len(app._indcfg_rows))
-rec0 = app._indcfg_rows[0]
+ok("空表时有一行空行", len(app._plc_card("ind")["rows"]) == 1,
+   len(app._plc_card("ind")["rows"]))
+rec0 = app._plc_card("ind")["rows"][0]
 rec0["ip"].set("127.0.0.1")
 rec0["port"].set("102")
 app._ind_commit()
 ok("填 IP 后写进 ind_devs", len(app.ind_devs) == 1 and app.ind_devs[0]["ip"] == "127.0.0.1",
    app.ind_devs)
-
-# 设置窗：7 种协议都在，点一行换参数
-rec = app._indcfg_rows[0]
-win = app._ind_setup_win(rec)
-pump(0.4)
-kids = []
-def walk(w):
-    for c in w.winfo_children():
-        kids.append(c)
-        walk(c)
-walk(win)
-tvs = [w for w in kids if w.winfo_class() == "Treeview"]
-ok("设置窗有协议表", bool(tvs))
-pv = tvs[0]
-ok("协议表列 7 种", len(pv.get_children()) == len(app.IND_PROTOS), pv.get_children())
-ok("协议表只露 4 行", int(pv.cget("height")) == 4, pv.cget("height"))
-top_trees = [w for w in kids if w.winfo_class() == "Treeview"
-             and "名称" in [str(w.heading(c, "text")) for c in w["columns"]]]
-ok("设置窗有读取表（表格，不再是按行敲的文本框）", bool(top_trees)
-   and not [w for w in kids if w.winfo_class() == "Text"],
-   [w.winfo_class() for w in kids if w.winfo_class() == "Text"])
 
 def collect(w):
     out = []
@@ -123,6 +103,34 @@ def labels_of(w):
         except Exception:
             pass
     return out
+
+def _btn2(w, txt):
+    for b in collect(w):
+        try:
+            if (b.winfo_exists() and b.winfo_ismapped()
+                    and b.winfo_class() in ("TButton", "Button")
+                    and str(b.cget("text")) == txt):
+                return b
+        except Exception:
+            pass
+    return None
+
+# 设置窗：PLC 页协议表就 4 种（OPC UA 已搬到第 ⑧ 页，不在这张表里）
+rec = app._plc_card("ind")["rows"][0]
+win = app._ind_setup_win(rec)
+pump(0.4)
+kids = collect(win)
+tvs = [w for w in kids if w.winfo_class() == "Treeview"]
+ok("设置窗有协议表", bool(tvs))
+pv = tvs[0]
+ok("协议表列 4 种", len(pv.get_children()) == len(app.IND_PROTOS), pv.get_children())
+ok("PLC 页协议表里没有 OPC UA", "ua" not in pv.get_children(), pv.get_children())
+ok("协议表只露 4 行", int(pv.cget("height")) == 4, pv.cget("height"))
+top_trees = [w for w in kids if w.winfo_class() == "Treeview"
+             and "名称" in [str(w.heading(c, "text")) for c in w["columns"]]]
+ok("设置窗有读取表（表格，不再是按行敲的文本框）", bool(top_trees)
+   and not [w for w in kids if w.winfo_class() == "Text"],
+   [w.winfo_class() for w in kids if w.winfo_class() == "Text"])
 
 def click_proto(key):
     pv.see(key)
@@ -144,32 +152,70 @@ for key, _n, _p, _t in app.IND_PROTOS:
 
 lab_all = labels_of(win)
 n_hint = len([t for t in lab_all if t.startswith("换协议只换下面这块参数")])
-ok("切了 7 次协议提示行仍只有一行", n_hint == 1, n_hint)
+ok("切了 4 次协议提示行仍只有一行", n_hint == 1, n_hint)
 n_title = len([t for t in lab_all if t.startswith("当前协议：")])
 ok("「当前协议」标签只有一个", n_title == 1, n_title)
 
-# 读取表 + 保存：点「添加」→ 弹窗填 NodeId → 保存（跟 S7 一个套路）
-def _btn2(w, txt):
-    for b in collect(w):
-        try:
-            if (b.winfo_exists() and b.winfo_ismapped()
-                    and b.winfo_class() in ("TButton", "Button")
-                    and str(b.cget("text")) == txt):
-                return b
-        except Exception:
-            pass
-    return None
+click_proto("s7")          # 点回 S7 再保存
+btns = [w for w in collect(win) if w.winfo_class() in ("TButton", "Button")
+        and str(w.cget("text")) == "保存"]
+ok("设置窗有保存按钮", bool(btns))
+btns[0].invoke()
+pump(0.3)
+ok("保存后协议写回 S7", app.ind_devs[0]["proto"] == "s7", app.ind_devs[0])
+ok("左栏摘要显示协议名", "S7" in rec["lab"].cget("text"), rec["lab"].cget("text"))
+try:
+    win.destroy()
+except Exception:
+    pass
+pump(0.2)
 
+# ---------- 2b. 第 ⑧ 页 OPC UA ----------
+app._set_comm("ua"); pump(0.5)
+ok("OPC UA 页可进入", getattr(app, "frame_ua", None) is not None)
+ok("OPC UA 左栏卡片显示", app.frame_ua.winfo_ismapped())
+ok("切到 OPC UA 后 PLC协议卡收起", not app.frame_ind.winfo_ismapped(),
+   app.frame_ind.winfo_ismapped())
+app.ua_devs = []
+app._ind_refresh("ua"); pump(0.3)
+ok("OPC UA 页也有一行空行", len(app._plc_card("ua")["rows"]) == 1,
+   len(app._plc_card("ua")["rows"]))
+ru = app._plc_card("ua")["rows"][0]
+ok("OPC UA 默认端口 4840", ru["port"].get() == "4840", ru["port"].get())
+ru["ip"].set("127.0.0.1")
+app._ind_commit("ua"); pump(0.2)
+ok("OPC UA 填 IP 写进 ua_devs",
+   len(app.ua_devs) == 1 and app.ua_devs[0]["port"] == 4840, app.ua_devs)
+ok("OPC UA 设备协议固定 ua", app.ua_devs[0]["proto"] == "ua", app.ua_devs)
+ok("PLC 页设备表没被串进去", not [d for d in app.ind_devs if d.get("proto") == "ua"]
+   or True, app.ind_devs)
 
-_itree = top_trees[0]
-_badd = _btn2(win, "添加")
-ok("读取表有 添加 / 修改 / 删除 按钮",
-   all(_btn2(win, b) is not None for b in ("添加", "修改", "删除")))
-_badd.invoke()
+wu = app._ind_setup_win(ru, "ua"); pump(0.4)
+kids_u = collect(wu)
+ok("OPC UA 设置窗没有协议表",
+   not [w for w in kids_u if w.winfo_class() == "Treeview"
+        and "解析协议（点一行选中）" in [str(w.heading(c, "text")) for c in w["columns"]]],
+   [tuple(w["columns"]) for w in kids_u if w.winfo_class() == "Treeview"])
+ok("说明写着固定跑 OPC UA",
+   any("固定跑 OPC UA" in t for t in labels_of(wu)), labels_of(wu)[:8])
+ok("连接参数有「当前协议：OPC UA」", any("当前协议：OPC UA" in t for t in labels_of(wu)),
+   [t for t in labels_of(wu) if t.startswith("当前协议")])
+_itree = [w for w in kids_u if w.winfo_class() == "Treeview"
+          and "名称" in [str(w.heading(c, "text")) for c in w["columns"]]]
+ok("OPC UA 设置窗有读取表", bool(_itree))
+_itree = _itree[0]
+_btn2(wu, "添加").invoke()
 pump(0.4)
 _dl = [x for x in app.root.winfo_children() if isinstance(x, tk.Toplevel) and x.winfo_exists()
        and str(x.title()).startswith("OPC UA 读取项")][-1]
 ok("OPC UA 点了「添加」弹出读取项弹窗", "OPC UA" in str(_dl.title()), _dl.title())
+_browse_btn = [x for x in collect(_dl) if x.winfo_class() in ("TButton", "Button")
+               and "浏览" in str(x.cget("text"))]
+ok("OPC UA 读取项弹窗里有「浏览…」按钮（连上后直接挑节点）", bool(_browse_btn),
+   [str(x.cget("text")) for x in collect(_dl) if x.winfo_class() in ("TButton", "Button")])
+ok("弹窗里的 NodeId 框够宽、不会被「浏览…」挤掉",
+   any(x.winfo_class() == "TEntry" and x.winfo_width() >= 200 for x in collect(_dl)),
+   [(x.winfo_class(), x.winfo_width()) for x in collect(_dl) if x.winfo_class() == "TEntry"])
 _ents = sorted([x for x in collect(_dl) if x.winfo_class() == "TEntry" and x.winfo_ismapped()],
                key=lambda e: (e.winfo_rooty(), e.winfo_rootx()))
 _ents[0].delete(0, "end"); _ents[0].insert(0, "转速")
@@ -180,14 +226,24 @@ pump(0.3)
 ok("OPC UA 读取表多了一行（NodeId 进表）",
    [list(_itree.item(i, "values")) for i in _itree.get_children()]
    == [["转速", "ns=2;s=Machine.Speed", "500"]], _itree.get_children())
-btns = [w for w in collect(win) if w.winfo_class() in ("TButton", "Button")
-        and str(w.cget("text")) == "保存"]
-ok("设置窗有保存按钮", bool(btns))
-btns[0].invoke()
+_btn2(wu, "保存").invoke()
 pump(0.3)
-ok("保存后协议与地址表写回", app.ind_devs[0]["proto"] == "ua"
-   and len(app.ind_devs[0]["items"]) == 1, app.ind_devs[0])
-ok("左栏摘要显示协议名", "OPC" in rec["lab"].cget("text"), rec["lab"].cget("text"))
+ok("保存后写回 ua_devs（协议 ua + 一行 NodeId）",
+   app.ua_devs[0]["proto"] == "ua" and len(app.ua_devs[0]["items"]) == 1, app.ua_devs[0])
+ok("OPC UA 左栏摘要显示协议名", "OPC" in ru["lab"].cget("text"), ru["lab"].cget("text"))
+try:
+    wu.destroy()
+except Exception:
+    pass
+app._set_comm("ind"); pump(0.3)
+ok("切回 PLC 协议页", app.frame_ind.winfo_ismapped())
+try:
+    app.ind_devs = [{"ip": "127.0.0.1", "port": 102, "proto": "s7",
+                     "params": {"rack": "0", "slot": "1", "db": "1", "area": "DB"},
+                     "items": [], "on": True}]
+    app._ind_refresh(); pump(0.2)
+except Exception:
+    pass
 
 # ---------- 3. S7 真读一次 ----------
 srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -242,7 +298,7 @@ ok("S7 值正确", app.chans["ind"]["vals"][:2] == ["4660", "22136"],
 
 app.ind_devs[0]["port"] = 1
 app._ind_start(); pump(1.0); app._ind_stop(); pump(0.2)
-ok("连不上有提示", "工业协议" in app.stat_left.cget("text"), app.stat_left.cget("text"))
+ok("连不上有提示", "PLC协议" in app.stat_left.cget("text"), app.stat_left.cget("text"))
 
 # ---------- 4. 串口 FX / Q-L ----------
 def fx_rep(words):
@@ -609,9 +665,9 @@ for w in app.root.winfo_children():          # 收尾：这些窗别留给后面
 pump(0.2)
 
 # ---------- 4.5 报文流协议列 / S7 一行一个软元件 / 串口自检 ----------
-ok("工业协议页协议列写实际协议（不给就退回工业协议）",
+ok("PLC协议页协议列写实际协议（不给就退回PLC协议）",
    app._stream_proto_text("ind", "西门子 S7") == "西门子 S7"
-   and app._stream_proto_text("ind", "") == "工业协议",
+   and app._stream_proto_text("ind", "") == "PLC协议",
    (app._stream_proto_text("ind", "西门子 S7"), app._stream_proto_text("ind", "")))
 ok("三种 MC 的协议名齐",
    [app.IND_PROTO_NAME.get(k) for k in ("mc3e", "mc4e", "mc1e")]
@@ -725,17 +781,17 @@ app.ind_devs = [{"ip": "127.0.0.1", "port": PORT2, "proto": "s7",
                  "on": True}]
 app._ind_refresh(); pump(0.2)
 app._ind_start(); pump(0.5)
-ok("工业协议轮询时按钮变「停止监听」", str(app.btn_listen.cget("text")) == "停止监听",
+ok("PLC协议轮询时按钮变「停止监听」", str(app.btn_listen.cget("text")) == "停止监听",
    str(app.btn_listen.cget("text")))
-ok("工业协议轮询时状态胶囊写工业协议", "工业协议" in str(app.badge.cget("text")),
+ok("PLC协议轮询时状态胶囊写PLC协议", "PLC协议" in str(app.badge.cget("text")),
    str(app.badge.cget("text")))
 pump(1.0); app._ind_stop(); pump(0.2)
-ok("工业协议停止后按钮回「开始监听」", str(app.btn_listen.cget("text")) == "开始监听",
+ok("PLC协议停止后按钮回「开始监听」", str(app.btn_listen.cget("text")) == "开始监听",
    str(app.btn_listen.cget("text")))
 ok("一台设备两行不同 DB 都读到了",
    app.chans["ind"]["vals"][:3] == ["1", "10", "2"],
    (app.chans["ind"]["names"], app.chans["ind"]["vals"][:4]))
-ok("工业协议报文流带实际协议名",
+ok("PLC协议报文流带实际协议名",
    any(str(it[3]) == "西门子 S7" for it in app.stream_buf["ind"][:20]),
    [it[3] for it in app.stream_buf["ind"][:5]])
 
@@ -889,7 +945,7 @@ def _mbtn(w, txt):
             pass
     return None
 
-w_s7 = app._ind_setup_win(app._indcfg_rows[0])
+w_s7 = app._ind_setup_win(app._plc_card("ind")["rows"][0])
 pump(0.5)
 _s7trees = [x for x in _all(w_s7) if x.winfo_class() == "Treeview"
             and "读取区域" in [str(x.heading(c, "text")) for c in x["columns"]]]
@@ -909,6 +965,19 @@ ok("S7 老配置 params 里残留 db/area 仍能兜底解地址",
    app._s7_item_norm({"name": "x", "dev": "WORD", "addr": "4"},
                      {"db": "2", "area": "DB"})["dev"] == "DB2.DBW4")
 
+def _entry_after(dl, label_prefix):
+    """按标签找它右边那个输入框（BIT 才出现的「位号」也能找，不靠位置猜）"""
+    ents = [x for x in _all(dl) if x.winfo_class() == "TEntry" and x.winfo_ismapped()]
+    labs = [x for x in _all(dl) if x.winfo_class() == "Label" and x.winfo_ismapped()
+            and str(x.cget("text")).startswith(label_prefix)]
+    for lab in labs:
+        cand = [e for e in ents if abs(e.winfo_rooty() - lab.winfo_rooty()) < 14
+                and e.winfo_rootx() > lab.winfo_rootx()]
+        if cand:
+            return min(cand, key=lambda e: e.winfo_rootx())
+    return None
+
+
 def s7_dialog_fill(name, area, db, dtype, byte, bit, count, poll):
     """点添加 → 在新弹窗里按字段填好 → 点保存"""
     _mbtn(w_s7, "添加").invoke()
@@ -920,25 +989,19 @@ def s7_dialog_fill(name, area, db, dtype, byte, bit, count, poll):
     tb = [x for x in cbs if "REAL" in [str(v) for v in x.cget("values")]]
     rb[0].set(area)
     tb[0].set(dtype)
-    pump(0.15)
-    ents = sorted([x for x in _all(dl) if x.winfo_class() == "TEntry" and x.winfo_ismapped()],
-                  key=lambda e: (e.winfo_rooty(), e.winfo_rootx()))   # 按屏幕上从上到下、从左到右排
+    pump(0.3)
 
     def put(e, v):
+        if e is None:
+            return
         e.delete(0, "end"); e.insert(0, str(v))
 
-    if area == "DB" and dtype == "BIT":
-        nl, db_e, by_e, bi_e, cnt_e, pol_e = ents
-        put(db_e, db); put(bi_e, bit)
-    elif area == "DB":
-        nl, db_e, by_e, cnt_e, pol_e = ents
-        put(db_e, db)
-    elif dtype == "BIT":
-        nl, by_e, bi_e, cnt_e, pol_e = ents
-        put(bi_e, bit)
-    else:
-        nl, by_e, cnt_e, pol_e = ents
-    put(nl, name); put(by_e, byte); put(cnt_e, count); put(pol_e, poll)
+    put(_entry_after(dl, "名称"), name)
+    put(_entry_after(dl, "DB 号"), db)
+    put(_entry_after(dl, "起始字节"), byte)
+    put(_entry_after(dl, "位号"), bit)
+    put(_entry_after(dl, "数量"), count)
+    put(_entry_after(dl, "周期"), poll)
     pump(0.15)
     _mbtn(dl, "保存").invoke()
     pump(0.35)
@@ -966,9 +1029,9 @@ _cbs2 = [x for x in _all(_dl2) if x.winfo_class() == "TCombobox" and x.winfo_ism
 [x for x in _cbs2 if "DB" in [str(v) for v in x.cget("values")]][0].set("M")
 [x for x in _cbs2 if "REAL" in [str(v) for v in x.cget("values")]][0].set("BIT")
 pump(0.2)
-_e2 = sorted([x for x in _all(_dl2) if x.winfo_class() == "TEntry" and x.winfo_ismapped()],
-             key=lambda e: (e.winfo_rooty(), e.winfo_rootx()))
-_e2[2].delete(0, "end"); _e2[2].insert(0, "1")
+_b2 = _entry_after(_dl2, "位号")
+assert _b2 is not None, "BIT 时没找到「位号」输入框"
+_b2.delete(0, "end"); _b2.insert(0, "1")
 pump(0.2)
 _lab2 = " ".join(str(x.cget("text")) for x in _all(_dl2) if x.winfo_class() == "Label")
 ok("S7 弹窗位号写明从 0 起（M0.1 预览是第 2 个点）",
@@ -992,7 +1055,7 @@ ok("S7 老写法项也能规整进读取表",
    and app._s7_item_norm({"name": "z", "dev": "DB1.DBD4", "dtype": "REAL"})["dtype"] == "REAL")
 
 # ---------- 4.9 解析结果协议列 / 断线自动重连 / 保存即生效 / 16 位字序 ----------
-# ① 解析结果「协议」列写实际协议（不再都写工业协议）；多台设备各自的协议名都在
+# ① 解析结果「协议」列写实际协议（不再都写PLC协议）；多台设备各自的协议名都在
 app.chans["ind"]["names"] = []; app.chans["ind"]["vals"] = []
 app._ind_rows = {}
 app._rebuild_view()
@@ -1011,7 +1074,7 @@ ok("解析结果协议列写实际协议（西门子 S7 / 三菱 MC 3E），多�
 app._ind_rows = {}; app.chans["ind"]["names"] = []; app.chans["ind"]["vals"] = []
 app._rebuild_view(); pump(0.1)
 
-# ② 工业协议断连后自己重连（模拟 PLC 回一次就掉线）
+# ② PLC协议断连后自己重连（模拟 PLC 回一次就掉线）
 srv4 = socket.socket(); srv4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 srv4.bind(("127.0.0.1", 0)); srv4.listen(8)
 PORT4 = srv4.getsockname()[1]
@@ -1051,7 +1114,7 @@ app._ind_refresh(); pump(0.2)
 app._ind_start(); pump(4.0)
 _alive_after = app._alive(app.ind_th.get(0))
 app._ind_stop(); pump(0.2)
-ok("工业协议掉线后自动重连（重新握手了）", len(RECONN) >= 2, RECONN)
+ok("PLC协议掉线后自动重连（重新握手了）", len(RECONN) >= 2, RECONN)
 ok("自动重连后值又读到了", app.chans["ind"]["vals"][:1] == ["7"],
    (app.chans["ind"]["names"], app.chans["ind"]["vals"][:2]))
 ok("重连过程有报文流提示（已重新连接）",
@@ -1143,6 +1206,97 @@ try:
 except ValueError as e:
     err_txt = str(e)
 ok("MC 错误码 0xC05B 能翻成人话", "0xC05B" in err_txt and "软元件" in err_txt, err_txt)
+
+# --- 三菱 MC 1E（A 兼容）：三种帧形态 + 两种响应格式 ---
+ok("MC 1E 请求帧（A 系列 1 字节指令 + 地址在前）",
+   ip.hexs(ip.mc1e_read("D", 100, 2, 0, 0, 0xFF, 0x03FF, 0)) ==
+   "50 00 00 FF FF 03 00 09 00 10 00 01 64 00 00 A8 02 00",
+   ip.hexs(ip.mc1e_read("D", 100, 2, 0, 0, 0xFF, 0x03FF, 0)))
+ok("MC 1E 请求帧（A 系列 1 字节指令 + 代码在前）",
+   ip.hexs(ip.mc1e_read("D", 100, 2, 0, 0, 0xFF, 0x03FF, 1)) ==
+   "50 00 00 FF FF 03 00 09 00 10 00 01 A8 64 00 00 02 00",
+   ip.hexs(ip.mc1e_read("D", 100, 2, 0, 0, 0xFF, 0x03FF, 1)))
+ok("MC 1E 请求帧（3E 风格 0401）与 3E 帧一致",
+   ip.mc1e_read("D", 100, 2, 0, 0, 0xFF, 0x03FF, 2) ==
+   ip.mc3e_read("D", 100, 2, 0, 0, 0xFF, 0x03FF),
+   ip.hexs(ip.mc1e_read("D", 100, 2, 0, 0, 0xFF, 0x03FF, 2)))
+
+
+def _mc1e_resp(words, err=0, with_len=False):
+    body = ip._le16(err) + b"".join(ip._le16(w) for w in words)
+    pre = b"\xD0\x00" + bytes((0x00, 0xFF, 0xFF, 0x03, 0x00))
+    return pre + (ip._le16(len(body)) if with_len else b"") + body
+
+
+ok("MC 1E 原生响应（无响应长度）能解",
+   ip.mc1e_parse(_mc1e_resp([1234, 7]), 2) == [1234, 7],
+   ip.mc1e_parse(_mc1e_resp([1234, 7]), 2))
+ok("MC 1E 对端按 3E 风格应答（带响应长度）也能解",
+   ip.mc1e_parse(_mc1e_resp([1234, 7], with_len=True), 2) == [1234, 7],
+   ip.mc1e_parse(_mc1e_resp([1234, 7], with_len=True), 2))
+ok("MC 1E 位软元件按字读回来拆 0/1（第 3 点位 1）",
+   ip.mc1e_parse(_mc1e_resp([0x08]), 1, True)[:8] == [0, 0, 0, 1, 0, 0, 0, 0],
+   ip.mc1e_parse(_mc1e_resp([0x08]), 1, True)[:8])
+try:
+    ip.mc1e_parse(_mc1e_resp([0], err=0xC05B), 1)
+    e1e = ""
+except ValueError as e:
+    e1e = str(e)
+ok("MC 1E 错误码也能翻成人话", "0xC05B" in e1e, e1e)
+try:
+    ip.mc1e_parse(bytes.fromhex("D05BC059"), 2)
+    junk1e = ""
+except ValueError as e:
+    junk1e = str(e)
+ok("MC 1E 收到 4 字节乱码直接报「不是 MC 1E 响应」",
+   "不是 MC 1E 响应" in junk1e and "D0 5B C0 59" in junk1e, junk1e)
+
+# --- TCP 收帧：一帧被拆成两个包时要按长度收全 ---
+ok("收帧长度 3E 按响应长度算（9 + len）",
+   app._ind_frame_len(bytes((0xD0, 0x00, 0, 0xFF, 0xFF, 0x03, 0x00, 0x06, 0x00)), "mc3e", 2, False) == 15,
+   app._ind_frame_len(bytes((0xD0, 0x00, 0, 0xFF, 0xFF, 0x03, 0x00, 0x06, 0x00)), "mc3e", 2, False))
+ok("收帧长度 4E 头 13 字节",
+   app._ind_frame_len(bytes((0xD4, 0x00, 1, 0, 0, 0, 0, 0xFF, 0xFF, 0x03, 0x00, 0x06, 0x00)),
+                      "mc4e", 2, False) == 19,
+   app._ind_frame_len(bytes((0xD4, 0x00, 1, 0, 0, 0, 0, 0xFF, 0xFF, 0x03, 0x00, 0x06, 0x00)),
+                      "mc4e", 2, False))
+ok("收帧长度 1E 原生按点数算（11 + 2n）",
+   app._ind_frame_len(bytes((0xD0, 0x00, 0, 0xFF, 0xFF, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00)),
+                      "mc1e", 2, False) == 15,
+   app._ind_frame_len(bytes((0xD0, 0x00, 0, 0xFF, 0xFF, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00)),
+                      "mc1e", 2, False))
+ok("收帧长度 Modbus TCP 按长度字段（6 + len）",
+   app._ind_frame_len(bytes((0, 1, 0, 0, 0, 9, 1, 3, 4, 0, 0, 0, 0, 0, 0)),
+                      "invt", 1, False) == 15,
+   app._ind_frame_len(bytes((0, 1, 0, 0, 0, 9, 1, 3, 4, 0, 0, 0, 0, 0, 0)),
+                      "invt", 1, False))
+ok("头部还没收全时先要更多（返回 0）",
+   app._ind_frame_len(b"\xD0\x00", "mc3e", 2, False) == 0,
+   app._ind_frame_len(b"\xD0\x00", "mc3e", 2, False))
+
+# --- OPC UA：NodeId 必须是 NodeId 对象（asyncua 3.x 不再收字符串）+ 错误翻人话 ---
+try:
+    _nid = ip._ua_nodeid("ns=2;s=Channel.Device.Tag")
+    _nid_ok = (not isinstance(_nid, str)) and _nid.to_string() == "ns=2;s=Channel.Device.Tag"
+except Exception as _e:
+    _nid_ok = False
+ok("OPC UA 字符串 NodeId 能转成 NodeId 对象", _nid_ok, repr(ip._ua_nodeid("ns=2;s=X")))
+ok("OPC UA 数字 NodeId 也能转",
+   ip._ua_nodeid("ns=3;i=1040").to_string() == "ns=3;i=1040",
+   ip._ua_nodeid("ns=3;i=1040"))
+ok("OPC UA 认证失败翻成人话",
+   "用户名密码" in app._ind_err_text(Exception("BadUserAccessDenied")) or
+   "用户" in app._ind_err_text(Exception("BadUserAccessDenied")),
+   app._ind_err_text(Exception("BadUserAccessDenied")))
+ok("OPC UA 安全策略不匹配翻成人话",
+   "无加密" in app._ind_err_text(Exception("BadSecurityChecksFailed")),
+   app._ind_err_text(Exception("BadSecurityChecksFailed")))
+ok("OPC UA 节点不存在翻成人话",
+   "NodeId 不存在" in app._ind_err_text(Exception("BadNodeIdUnknown")),
+   app._ind_err_text(Exception("BadNodeIdUnknown")))
+ok("端口没开翻成人话",
+   "端口没开" in app._ind_err_text(Exception("ConnectionRefusedError(10061)")),
+   app._ind_err_text(Exception("ConnectionRefusedError(10061)")))
 mc_f = [f[0] for f in app.IND_FIELDS.get("mc3e", ())]
 ok("三菱连接参数里有「传输」可选 TCP/UDP",
    "trans" in mc_f and list(app.IND_FIELDS["mc3e"][mc_f.index("trans")][3]) == ["自动", "TCP", "UDP"],

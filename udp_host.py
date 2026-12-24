@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """上位机（Python + tkinter，单窗口，UDP + Modbus RTU + Modbus TCP 三合一）
 
 功能：
@@ -36,7 +36,7 @@ from tkinter import ttk, messagebox, filedialog, simpledialog
 import udp_parser as up
 
 APP_NAME = "多协议上位机"      # 软件名：窗口标题、顶栏品牌字都用它（标题上不挂版本号）
-APP_VER = "1.3.24"          # 内部版本号：只用于 README / 发布，界面不显示
+APP_VER = "1.3.37"          # 内部版本号：只用于 README / 发布，界面不显示
 # 默认开窗的客户区大小（物理像素）：开窗量出来就是 2484x1700（含标题栏和边框）。
 # 高 DPI 屏上这个进程拿到的坐标是"逻辑像素"，实际除以缩放比再用，见 App._def_size()。
 TARGET_W, TARGET_H = 2480, 1636
@@ -82,6 +82,7 @@ MONO = ("Consolas", 9)
 PAD = 12            # 卡片内左右留白
 GAP = 10            # 卡片之间的间距
 LEFT_W = 456        # 左栏宽度（够放下最长的那行标签）
+IP_COLS = 15        # 填 IP 的输入框统一 15 字：正好装下 255.255.255.255，14 位会裁掉最后一位
 TITLE_FONT = ("Microsoft YaHei UI", 10, "bold")
 TINY = ("Microsoft YaHei UI", 8)
 
@@ -92,45 +93,53 @@ ICON_NAME = "报文解析上位机.ico"      # 窗口/任务栏图标（打包�
 MAX_ROWS = 500
 MAX_HISTORY = 20000          # 历史缓存的最大帧数（供导出 CSV / 曲线使用）
 
-# 六路数据通道：UDP 报文 / TCP 客户端 / TCP 服务端 / Modbus RTU / Modbus TCP / CAN
+# 八路数据通道：UDP 报文 / TCP 客户端 / TCP 服务端 / Serial Port / Modbus TCP / CAN /
+# PLC 协议（S7、三菱 MC）/ OPC UA
 # 每路各自一套数据项、数值、历史、报文流、记录文件，互不覆盖，可以同时运行
-CHAN_KEYS = ("udp", "tcpc", "tcps", "mb", "mt", "can", "ind")
+CHAN_KEYS = ("udp", "tcpc", "tcps", "mb", "mt", "can", "ind", "ua")
 # 「解析结果」顶上协议胶囊的默认排列（用户拖好之后定下来的顺序，可继续拖）
-CHIP_ORDER = ("udp", "mb", "tcpc", "can", "mt", "tcps", "ind")
+CHIP_ORDER = ("udp", "mb", "tcpc", "can", "mt", "tcps", "ind", "ua")
 # 「通道」下拉框里显示的名字：Modbus 两路写全，别跟报文的 TCP 混
 CHAN_PICK = {"udp": "UDP", "tcpc": "TCP客户端", "tcps": "TCP服务端",
              "mb": "Serial Port", "mt": "Modbus TCP", "can": "CAN 总线",
-             "ind": "工业协议"}
+             "ind": "PLC协议", "ua": "OPC UA"}
 CHAN_PICK_OF = {v: k for k, v in CHAN_PICK.items()}      # 显示名 → 通道键
-CHAN_PICK_OF.update({"Modbus RTU": "mb", "RTU": "mb"})   # 老配置里的叫法照样认
+# 老配置里的叫法照样认（工业协议 = 现在的 PLC 协议）
+CHAN_PICK_OF.update({"Modbus RTU": "mb", "RTU": "mb", "工业协议": "ind", "工业": "ind",
+                     "PLC协议": "ind"})
 CHAN_LABEL = {"udp": "UDP", "tcpc": "TCP客户端", "tcps": "TCP服务端",
-              "mb": "Serial Port", "mt": "TCP", "can": "CAN", "ind": "工业协议"}
+              "mb": "Serial Port", "mt": "TCP", "can": "CAN", "ind": "PLC协议",
+              "ua": "OPC UA"}
 # 记录 CSV 的文件名后缀（界面上叫 Serial Port，文件名用短的 Serial：数据记录_Serial.csv）
-REC_LABEL = dict(CHAN_LABEL, mb="Serial", ind="工业")
+REC_LABEL = dict(CHAN_LABEL, mb="Serial", ind="PLC", ua="OPCUA")
 # 老版本用过的记录文件后缀：开机时改名 / 并进新表，历史不丢
-REC_OLD_LABELS = {"mb": ("Serial Port", "RTU")}
+REC_OLD_LABELS = {"mb": ("Serial Port", "RTU"), "ind": ("工业",), "ua": ("OPC UA",)}
 # 窄地方（顶栏、勾选项）用的短名，免得把一行挤爆
 CHAN_SHORT = {"udp": "UDP", "tcpc": "TCP客", "tcps": "TCP服", "mb": "Serial", "mt": "TCP",
-              "can": "CAN", "ind": "工业"}
+              "can": "CAN", "ind": "PLC", "ua": "OPC"}
 # 胶囊行距：上下各留一半，两行胶囊之间 = CHIP_ROW_GAP，按钮那排跟胶囊之间也用它
 CHIP_ROW_GAP = 4
 # 「解析结果」表的协议列用长名，跟顶栏页面 / 状态胶囊上的叫法对齐
 CHAN_TITLE = {"udp": "UDP 报文", "tcpc": "TCP 客户端", "tcps": "TCP 服务端",
               "mb": "Serial Port", "mt": "Modbus TCP", "can": "CAN 总线",
-              "ind": "工业协议"}
+              "ind": "PLC协议", "ua": "OPC UA"}
 CHAN_COLOR = {"udp": ACCENT2, "tcpc": ACCENT2, "tcps": ACCENT2, "mb": ACCENT, "mt": WARN,
-              "can": "#b07cf0", "ind": "#e3a008"}
+              "can": "#b07cf0", "ind": "#e3a008", "ua": "#4cc9f0"}
 # 状态胶囊上的叫法：把「报文用的 TCP」和「Modbus TCP」分开，别混
 CHIP_TITLE = {"udp": "UDP 报文", "tcpc": "TCP 客户端·报文", "tcps": "TCP 服务端·报文",
               "mb": "Serial Port", "mt": "Modbus TCP", "can": "CAN 总线",
-              "ind": "工业协议"}
-CHIP_TIP = {"udp": "收 UDP 报文（自定义协议）",
-            "tcpc": "作为客户端连对方的 TCP 服务器，收自定义报文",
-            "tcps": "作为服务端等别人连，收自定义报文",
-            "mb": "Serial Port 轮询：MODBUS RTU / ASCII",
-            "mt": "走网口的 Modbus TCP 轮询（502 那套）",
-            "can": "USB-CAN 收标准帧 / 扩展帧 / 远程帧，按数据字节解析",
-            "ind": "S7 / 三菱 MC / 汇川 / 信捷 / OPC UA：按 IP 配协议后轮询读取"}
+              "ind": "PLC协议", "ua": "OPC UA"}
+# 胶囊区被挤窄时改叫这个短名（状态文字也收起来），这样还能排两列、不至于竖成一列
+CHIP_SHORT = {"udp": "UDP", "tcpc": "客户端", "tcps": "服务端", "mb": "串口",
+              "mt": "Modbus", "can": "CAN", "ind": "PLC", "ua": "OPC"}
+CHIP_TIP = {"udp": "收 UDP 报文",
+            "tcpc": "作客户端连 TCP 服务器收报文",
+            "tcps": "作服务端等别人来连",
+            "mb": "串口 Modbus RTU / ASCII",
+            "mt": "网口 Modbus TCP 轮询",
+            "can": "USB-CAN 标准帧 / 扩展帧",
+            "ind": "S7 / 三菱 MC 轮询",
+            "ua": "OPC UA 轮询（匿名 / 用户名）"}
 
 # 顶栏的页面下拉：页面键就是通道键（每页各有一套参数、规则、报文流、解析结果）
 PAGES = (("udp", "① UDP 报文"),
@@ -139,11 +148,12 @@ PAGES = (("udp", "① UDP 报文"),
          ("mb", "④ Serial Port 轮询"),
          ("mt", "⑤ Modbus TCP 轮询"),
          ("can", "⑥ CAN 总线"),
-         ("ind", "⑦ 工业协议"))
+         ("ind", "⑦ PLC 协议"),
+         ("ua", "⑧ OPC UA"))
 PAGE_NAME = dict(PAGES)
 MODBUS_CHANS = ("mb", "mt")          # 走报文轮询表的两页
 RAW_CHANS = ("udp", "tcpc", "tcps", "can")
-IND_PROTO_KEYS = ("s7", "mc3e", "mc4e", "mc1e", "invt", "xinje", "ua")  # 走「报文规则 + 数据定义」的几页
+IND_PROTO_KEYS = ("s7", "mc3e", "mc4e", "mc1e", "ua")  # 走「报文规则 + 数据定义」的几页
 # S7 地址表行尾可选的「类型」（不写就按地址后缀：DBW=字 / DBD=双字 / DBB=字节 / DBX=位 / M0.0=位）
 S7_DTYPE_ALIAS = {"WORD": "WORD", "U16": "WORD", "INT": "INT", "I16": "INT",
                   "DWORD": "DWORD", "U32": "DWORD", "DINT": "DINT", "I32": "DINT",
@@ -379,7 +389,7 @@ def _clip_rect(pts, x0, y0, x1, y1):
         pts = out
     return pts
 IID_PREFIX = {"udp": "u", "tcpc": "c", "tcps": "s", "mb": "m", "mt": "t", "can": "a",
-                  "ind": "i"}   # 表格行号前缀，避免各页撞号
+              "ind": "i", "ua": "p"}   # 表格行号前缀，避免各页撞号
 # 解析结果表的默认列宽：拖表头分隔线可改，右键表头恢复成这一套
 DEFAULT_PARSE_COLS = {"proto": 150, "idx": 40, "name": 240, "unit": 80, "value": 170}
 # 多久没收到报文就把该路数值退回「—」（没数据就别留着旧值冒充实时值）
@@ -1171,7 +1181,8 @@ class App:
         self.parse_units = []       # = view 里的单位
         self.parse_float = None     # 解析结果的悬浮窗（独立 Toplevel，没开时为 None）
         self.stream_float = None    # 报文流的悬浮窗（自带协议胶囊，只筛这一窗）
-        self.tool_float = None      # 工具箱（Ping / 扫同网段）
+        self.tool_float = None      # 网络工具（Ping / 扫同网段）
+        self.conv_float = None      # 进制转换（进制互转 / 十六进制↔浮点 / 进制↔ASCII）
         self._ping_busy = None      # 正在 Ping 时存那颗结果标签，防重复点
         self._scan_busy = False
         self._scan_stop = False
@@ -1738,6 +1749,8 @@ class App:
         self.page_tip = tk.Label(head, text=CHIP_TIP["udp"], bg=PANEL, fg=SUBTEXT,
                                  font=TINY)
         self.page_tip.pack(side="left", padx=(8, 0))
+        self._head = head
+        head.bind("<Configure>", lambda _e: self._fit_page_tip(), add="+")
         self.comm = "udp"
 
         # 右侧：时钟 · 状态 · 开始/停止
@@ -1767,6 +1780,29 @@ class App:
         self._style_comm_buttons("udp")
         self._tick_clock()
 
+    def _fit_page_tip(self):
+        """顶栏那句页面提示：窗口窄到挤不下就收起来，别把「开始监听」挤出窗口
+
+        先按右边那串（时钟 / 状态 / 开始监听）加上下拉框的实际宽度算可用空间，
+        剩余放不下整句提示就把它藏掉，宽回来再显示。
+        """
+        tip = getattr(self, "page_tip", None)
+        head = getattr(self, "_head", None)
+        if tip is None or head is None:
+            return
+        try:
+            head.update_idletasks()
+            need = (self.page_mark.winfo_reqwidth() + self.page_pick.winfo_reqwidth()
+                    + self.btn_listen.winfo_reqwidth() + self.badge.winfo_reqwidth()
+                    + self.clock_label.winfo_reqwidth() + tip.winfo_reqwidth() + 70)
+            narrow = head.winfo_width() < need
+            if narrow and tip.winfo_manager():
+                tip.pack_forget()
+            elif not narrow and not tip.winfo_manager():
+                tip.pack(side="left", padx=(8, 0), before=self.btn_listen)
+        except Exception:
+            pass
+
     # ---------- 顶栏参数区（三个通道各一套，切换时只换这一行） ----------
     def _build_params_udp(self, row):
         f = tk.Frame(row, bg=PANEL)
@@ -1783,12 +1819,12 @@ class App:
             justify="center"))
         self.bind_var = tk.StringVar(value="0.0.0.0")
         self.bind_box = _ui_field(gu, "监听地址", lambda p: ttk.Combobox(
-            p, textvariable=self.bind_var, width=16, font=("Consolas", 10),
+            p, textvariable=self.bind_var, width=IP_COLS, font=("Consolas", 10),
             state="normal", values=self._bind_choices(),
             postcommand=self._refresh_bind_addrs))
         self.tip_var = tk.StringVar(value="127.0.0.1")
         _ui_field(gu, "发送到 IP", lambda p: ttk.Entry(
-            p, textvariable=self.tip_var, width=16, font=("Consolas", 10)))
+            p, textvariable=self.tip_var, width=IP_COLS, font=("Consolas", 10)))
         self.tport_var = tk.StringVar(value="9000")
         _ui_field(gu, "端口", lambda p: ttk.Entry(
             p, textvariable=self.tport_var, width=6, font=("Consolas", 10),
@@ -1799,7 +1835,7 @@ class App:
         self.raw_pane["tcpc"] = gc
         self.tcpc_ip_var = tk.StringVar(value="127.0.0.1")
         _ui_field(gc, "服务器 IP", lambda p: ttk.Entry(
-            p, textvariable=self.tcpc_ip_var, width=16, font=("Consolas", 10)))
+            p, textvariable=self.tcpc_ip_var, width=IP_COLS, font=("Consolas", 10)))
         self.tcpc_port_var = tk.StringVar(value="9000")
         _ui_field(gc, "服务器端口", lambda p: ttk.Entry(
             p, textvariable=self.tcpc_port_var, width=7, font=("Consolas", 10),
@@ -1819,7 +1855,7 @@ class App:
         self.raw_pane["tcps"] = gs
         self.tcps_bind_var = tk.StringVar(value="0.0.0.0")
         self.tcps_bind_box = _ui_field(gs, "监听地址", lambda p: ttk.Combobox(
-            p, textvariable=self.tcps_bind_var, width=16, font=("Consolas", 10),
+            p, textvariable=self.tcps_bind_var, width=IP_COLS, font=("Consolas", 10),
             state="normal", values=self._bind_choices(),
             postcommand=self._refresh_bind_addrs))
         self.tcps_port_var = tk.StringVar(value="8000")
@@ -2030,7 +2066,7 @@ class App:
         self.mt_params = f
         self.tcp_ip_var = tk.StringVar(value="192.168.1.10")
         _ui_field(f, "目标 IP", lambda p: ttk.Entry(
-            p, textvariable=self.tcp_ip_var, width=16, font=("Consolas", 10)))
+            p, textvariable=self.tcp_ip_var, width=IP_COLS, font=("Consolas", 10)))
         self.tcp_port_var = tk.StringVar(value="502")
         _ui_field(f, "端口", lambda p: ttk.Entry(
             p, textvariable=self.tcp_port_var, width=6, font=("Consolas", 10),
@@ -2042,7 +2078,7 @@ class App:
         _ui_text(f, "Modbus TCP 轮询（功能码 01~04，端口一般 502）", font=TINY,
                  fg=SUBTEXT).pack(side="left", padx=(10, 0), pady=(0, 4), anchor="s")
 
-    # ---------- Ping / 网段扫描（工具箱用；后台跑系统 ping，不弹黑框） ----------
+    # ---------- Ping / 网段扫描（网络工具用；后台跑系统 ping，不弹黑框） ----------
     @staticmethod
     def _ping_host(ip, count=4, wait_ms=1000):
         """跑一次系统 ping，返回 {ok, loss, avg, err, raw}（不依赖第三方库）"""
@@ -2597,6 +2633,8 @@ class App:
             self.frame_ipcfg.pack_forget()
             if getattr(self, "frame_ind", None) is not None:
                 self.frame_ind.pack_forget()
+            if getattr(self, "frame_ua", None) is not None:
+                self.frame_ua.pack_forget()
             if mode == "mt":
                 self.frame_mbrtu.pack_forget()
                 self.frame_mbtcp.pack(side="top", fill="x", pady=(0, GAP),
@@ -2617,9 +2655,24 @@ class App:
             for _f in (self.frame_rules, self.frame_sender, self.frame_ipcfg,
                        self.frame_can, self.frame_mbrtu, self.frame_mbtcp, self.frame_port):
                 _f.pack_forget()
+            if getattr(self, "frame_ua", None) is not None:
+                self.frame_ua.pack_forget()
             self.frame_ind.pack(side="top", fill="x", pady=(0, GAP), before=self.frame_cache)
             self._ind_refresh()
-            self.stat_left.configure(text="工业协议：左栏「按 IP 配置」里加设备 → 选协议 → 填地址表 → 开始轮询")
+            self.stat_left.configure(text="PLC协议：左栏加设备 → 选协议 → 填地址表 → 开始轮询")
+        elif mode == "ua":
+            for _w in (self.udp_params, self.mb_params, self.mt_params, self.can_params):
+                _w.pack_forget()
+            self._build_ind_card("ua")
+            for _f in (self.frame_rules, self.frame_sender, self.frame_ipcfg,
+                       self.frame_can, self.frame_mbrtu, self.frame_mbtcp, self.frame_port):
+                _f.pack_forget()
+            if getattr(self, "frame_ind", None) is not None:
+                self.frame_ind.pack_forget()
+            self.frame_ua.pack(side="top", fill="x", pady=(0, GAP), before=self.frame_cache)
+            self._ind_refresh("ua")
+            self.stat_left.configure(
+                text="OPC UA：左栏加服务端 → 填端点 / 账号 → 加 NodeId → 开始轮询")
         elif mode == "can":
             self.can_params.pack(side="left", fill="y")
             self.frame_mbrtu.pack_forget()
@@ -2629,6 +2682,8 @@ class App:
             self.frame_port.pack_forget()
             if getattr(self, "frame_ind", None) is not None:
                 self.frame_ind.pack_forget()
+            if getattr(self, "frame_ua", None) is not None:
+                self.frame_ua.pack_forget()
             self.frame_can.pack(side="top", fill="x", pady=(0, GAP), before=self.frame_cache)
             if not getattr(self, "rules_hidden", False):
                 self.frame_rules.pack(side="top", fill="x", pady=(0, GAP),
@@ -2648,6 +2703,8 @@ class App:
             self.frame_port.pack_forget()
             if getattr(self, "frame_ind", None) is not None:
                 self.frame_ind.pack_forget()
+            if getattr(self, "frame_ua", None) is not None:
+                self.frame_ua.pack_forget()
             if not getattr(self, "rules_hidden", False):
                 self.frame_rules.pack(side="top", fill="x", pady=(0, GAP),
                                       before=self.frame_cache)
@@ -2689,6 +2746,10 @@ class App:
                     bool([t for t in (getattr(self, "ind_th", None) or {}).values()
                           if self._alive(t)]),
                     CHAN_COLOR["ind"]),
+            "ua": ("● 轮询中",
+                   bool([t for t in (self._plc_g("ua", "th", {}) or {}).values()
+                         if self._alive(t)]),
+                   CHAN_COLOR["ua"]),
         }
 
     def _refresh_pane_state(self):
@@ -2726,7 +2787,7 @@ class App:
     def _update_run_state(self):
         """按钮文字与右上角状态：五路各自独立，可以同时监听 + 轮询"""
         running_here = self._page_running()
-        if self.comm in MODBUS_CHANS:
+        if self.comm in MODBUS_CHANS or self.comm == "ua":
             self.btn_listen.configure(text="停止轮询" if running_here else "开始轮询")
         elif self.comm == "tcpc":
             self.btn_listen.configure(text="断开连接" if running_here else "连接")
@@ -2766,11 +2827,17 @@ class App:
             if getattr(self, "can_backend", None) is not None:
                 here = "CAN %s" % (getattr(self, "_can_live", "") or self._can_back_key())
         elif self.comm == "ind":
-            idle = "工业协议 未连接"
+            idle = "PLC协议 未连接"
             n_on = len([t for t in (getattr(self, "ind_th", None) or {}).values()
                         if self._alive(t)])
             if n_on:
-                here = "工业协议 · %d 台轮询中" % n_on
+                here = "PLC协议 · %d 台轮询中" % n_on
+        elif self.comm == "ua":
+            idle = "OPC UA 未连接"
+            n_on = len([t for t in (self._plc_g("ua", "th", {}) or {}).values()
+                        if self._alive(t)])
+            if n_on:
+                here = "OPC UA · %d 台轮询中" % n_on
         else:
             if self._alive(self.mb_thread):
                 here = "Serial Port " + (self._mb_live.split()[0] if self._mb_live else "?")
@@ -2794,8 +2861,8 @@ class App:
             return getattr(self, "can_backend", None) is not None
         if self.comm == "mb":
             return self._alive(self.mb_thread) or self._sp_any_running()
-        if self.comm == "ind":
-            return any(self._alive(t) for t in (getattr(self, "ind_th", None) or {}).values())
+        if self.comm in ("ind", "ua"):
+            return any(self._alive(t) for t in (self._plc_g(self.comm, "th", {}) or {}).values())
         return self._alive(self.mb_thread)
 
     def _build_main(self):
@@ -4312,14 +4379,15 @@ class App:
             ckbutton(row, text=CHAN_TITLE[src], variable=var,
                      command=lambda s=src: self._on_rec_toggle(s)).pack(
                 side="left", padx=(0, 6))
-        row = tk.Frame(b, bg=PANEL)
-        row.pack(fill="x", pady=(0, 6))
-        for src in CHAN_KEYS[3:]:           # Modbus 两路一行（跟上面那行对齐）
-            var = tk.BooleanVar(value=True)
-            self.rec_vars[src] = var
-            ckbutton(row, text=CHAN_TITLE[src], variable=var,
-                     command=lambda s=src: self._on_rec_toggle(s)).pack(
-                side="left", padx=(0, 16), pady=(2, 0))
+        for _grp in (CHAN_KEYS[3:5], CHAN_KEYS[5:]):   # 轮询两路一行、其余再一行
+            row = tk.Frame(b, bg=PANEL)
+            row.pack(fill="x", pady=(0, 6))
+            for src in _grp:
+                var = tk.BooleanVar(value=True)
+                self.rec_vars[src] = var
+                ckbutton(row, text=CHAN_TITLE[src], variable=var,
+                         command=lambda s=src: self._on_rec_toggle(s)).pack(
+                    side="left", padx=(0, 16), pady=(2, 0))
 
         row = tk.Frame(b, bg=PANEL)
         row.pack(fill="x", pady=(0, 6))
@@ -4344,16 +4412,18 @@ class App:
             ttk.Entry(row, textvariable=var, width=4, font=MONO,
                       justify="center").pack(side="left", padx=(0, 8))
             var.trace_add("write", lambda *a, s=src: self._on_rec_iv_change(s))
-        row = tk.Frame(b, bg=PANEL)
-        row.pack(fill="x", pady=(0, 4))
-        for src in CHAN_KEYS[3:]:           # Modbus 两路一行
-            _ui_text(row, CHAN_SHORT[src], font=TINY).pack(side="left", padx=(0, 3))
-            var = tk.StringVar(value="0")
-            self.rec_iv_vars[src] = var
-            ttk.Entry(row, textvariable=var, width=4, font=MONO,
-                      justify="center").pack(side="left", padx=(0, 12))
-            var.trace_add("write", lambda *a, s=src: self._on_rec_iv_change(s))
-        _ui_text(row, "ms", font=TINY).pack(side="left")
+        for _n, _grp in enumerate((CHAN_KEYS[3:5], CHAN_KEYS[5:])):
+            row = tk.Frame(b, bg=PANEL)
+            row.pack(fill="x", pady=(0, 4))
+            for src in _grp:
+                _ui_text(row, CHAN_SHORT[src], font=TINY).pack(side="left", padx=(0, 3))
+                var = tk.StringVar(value="0")
+                self.rec_iv_vars[src] = var
+                ttk.Entry(row, textvariable=var, width=4, font=MONO,
+                          justify="center").pack(side="left", padx=(0, 12))
+                var.trace_add("write", lambda *a, s=src: self._on_rec_iv_change(s))
+            if not _n:
+                _ui_text(row, "ms", font=TINY).pack(side="left")
 
         _ui_text(b, "0 = 每帧都写；六路各管各的", font=TINY).pack(anchor="w")
         self.rec_iv_hint = tk.Label(b, text="", bg=PANEL, fg=ACCENT2, font=TINY,
@@ -5008,10 +5078,10 @@ class App:
         self.stream_fmt = tk.StringVar(value="HEX")
         seg = tk.Frame(btns, bg=PANEL2, highlightthickness=1,
                        highlightbackground=BORDER)
-        seg.pack(side="left", padx=(0, 10), anchor="n")
+        seg.pack(side="left", padx=(0, 8), anchor="n")
         self.stream_fmt_btns = {}
         for _t in ("HEX", "ASCII"):
-            _b = tk.Label(seg, text=_t, font=TINY, padx=10, pady=2, cursor="hand2")
+            _b = tk.Label(seg, text=_t, font=TINY, padx=7, pady=2, cursor="hand2")
             _b.pack(side="left")
             _b.bind("<Button-1>", lambda e, t=_t: self._set_stream_fmt(t))
             self.stream_fmt_btns[_t] = _b
@@ -5033,9 +5103,9 @@ class App:
         # （报文流只画当前这一页的报文）
         crow = tk.Frame(inner, bg=PANEL)
         crow.pack(side="left", fill="x", expand=True, anchor="n")
-        self.pane_state = self._parse_chips(crow)
         # 顶行固定：左边胶囊、右边按钮，两边上沿齐平；窗口窄了胶囊自己少放几列，按钮不挪窝
         self._shead = {"inner": inner, "crow": crow, "btns": btns, "wide": True}
+        self.pane_state = self._parse_chips(crow)
 
         tk.Frame(tab, bg=BORDER, height=1).pack(side="top", fill="x")
 
@@ -5088,9 +5158,8 @@ class App:
         self.root.after_idle(lambda: self._stream_fit_cols(self.stream_tree))
         self.stream_hint = _ui_empty(holder, "等待报文…")
         # 底部一行操作提示：列宽怎么调、长报文怎么看全，别让人去猜那根线在哪
-        tk.Label(tab, bg=BG, fg=SUBTEXT, font=SMALL, anchor="w",
-                 text="双击「原始报文」列头＝按最长报文自适应 ｜ 右键列头＝调列宽 ｜ "
-                      "Shift+滚轮 / 点滚动条空槽＝左右滚 ｜ 双击一行＝看完整报文"
+        tk.Label(tab, bg=BG, fg=SUBTEXT, font=TINY, anchor="w",
+                 text="双击列头＝自适应宽度 ｜ 右键列头＝调宽 ｜ 双击一行＝看完整报文"
                  ).pack(side="top", fill="x", pady=(4, 0))
         self._align_bar_right(inner, self.stream_tree)   # 按钮右端与表头右端对齐
         self.stream_buf = {src: [] for src in CHAN_KEYS}   # 各路各留一份（原始字节），切页面时回填
@@ -5634,9 +5703,9 @@ class App:
         别的通道写通信方式的长名（UDP 报文 / Modbus TCP …）
         proto 不给就按这个口勾的解析方式推"""
         if src == "ind":
-            # 工业协议页：协议列写这台设备实际用的协议（西门子 S7 / 三菱 MC 3E…），
-            # 不再一律写「工业协议」
-            return str(proto or "") or CHAN_TITLE.get("ind", "工业协议")
+            # PLC协议页：协议列写这台设备实际用的协议（西门子 S7 / 三菱 MC 3E…），
+            # 不再一律写「PLC协议」
+            return str(proto or "") or CHAN_TITLE.get("ind", "PLC协议")
         if src != "mb":
             return CHAN_TITLE.get(src, CHAN_PICK.get(src, ""))
         key = str(proto or "").lower()
@@ -6045,11 +6114,31 @@ class App:
                 w.bind("<ButtonRelease-1>", lambda e, s=src: _release(e, s))
             st._chip = chip                  # 当前这一页高亮一下，免得看错页
             st._name = name
+            chip._st = st                    # 窄窗时把这句状态文字收掉
+            chip._name = name                # 窄窗时名字换成短名
+            try:                             # 「完整名字」下这颗多宽：换个说法不重算，避免抖动
+                chip.update_idletasks()
+                chip._wfull = chip.winfo_reqwidth()
+            except Exception:
+                chip._wfull = 0
             out[src] = st
             chips.append(chip)
             by_src[src] = chip
 
         def _reflow(_event=None):
+            # 拖窗口时 <Configure> 会连着来一串：合并成一次排版，也顺便避免重入死循环
+            try:
+                if view.get("_ref") is not None:
+                    strip.after_cancel(view["_ref"])
+            except Exception:
+                pass
+            try:
+                view["_ref"] = strip.after(1, _reflow_do)
+            except Exception:
+                pass
+
+        def _reflow_do():
+            view["_ref"] = None
             # 只排「在跑」的那几路：没启动的协议胶囊不占位置
             for c in chips:
                 if not getattr(c, "_live", True):
@@ -6064,6 +6153,10 @@ class App:
             if not n:
                 view["need3"] = 0
                 return
+            try:
+                avail = strip.winfo_width()
+            except Exception:
+                avail = 0
 
             def _row_need(k, gap=6):
                 # 按每行 k 个算，整行要多少像素：按列取最宽那颗 + 列间 gap
@@ -6074,24 +6167,52 @@ class App:
                     total += w + (gap if col < k - 1 else 0)
                 return total
 
-            cols = max(1, (n + 1) // 2) if n >= 3 else max(1, n)
-            gap = 6
-            try:
-                avail = strip.winfo_width()
-                if n >= 4 and avail > 1:
-                    # 先按 3 列试；放不下就减列；某一列布局还差几个像素时，
-                    # 先把列间距从 6 收到 4/2/0，别急着多折一行
-                    pick = None
-                    for k in range(cols, 0, -1):
-                        for g in (6, 4, 2, 0):
-                            if _row_need(k, g) <= avail:
-                                pick = (k, g)
-                                break
-                        if pick:
-                            break
-                    cols, gap = pick or (1, 0)
-            except Exception:
-                pass
+            def _set_compact(flag):
+                """窄窗时收掉状态文字、名字也换成短名（只留色条 + 短名），宽了再放回来"""
+                if all(getattr(c, "_compact", None) == flag for c in vis):
+                    return
+                for c in vis:
+                    c._compact = flag
+                    nm = getattr(c, "_name", None)
+                    if nm is not None:      # 名字跟着长 / 短，省出来的宽度留给列数
+                        try:
+                            nm.configure(text=(CHIP_SHORT.get(c._src, "")
+                                               if flag else
+                                               CHIP_TITLE.get(c._src, "")))
+                        except Exception:
+                            pass
+                    st_lbl = getattr(c, "_st", None)
+                    if st_lbl is None:
+                        continue
+                    try:
+                        if flag:
+                            st_lbl.pack_forget()
+                        elif not st_lbl.winfo_manager():
+                            st_lbl.pack(side="left", padx=(0, 4))
+                    except Exception:
+                        pass
+                try:
+                    strip.update_idletasks()
+                except Exception:
+                    pass
+
+            def _pick():
+                """一排最多能放几列：先按 3 列试，放不下就减列，间距从 6 收到 0"""
+                most = max(1, (n + 1) // 2) if n >= 3 else max(1, n)
+                if avail <= 1:
+                    return most, 6
+                for k in range(most, 0, -1):
+                    for g in (6, 4, 2, 0):
+                        if _row_need(k, g) <= avail:
+                            return k, g
+                return 1, 0
+
+            # 要不要换短名：只看「完整名字排三列」放不放得下——这个判断跟当前摆法无关，
+            # 所以不会压缩 / 还原来回抖；放得下就用全名，放不下才收成短名多挤一列
+            widest_full = max([(getattr(c, "_wfull", 0) or 0) for c in vis], default=0)
+            compact = bool(avail > 1 and widest_full and widest_full * 3 + 12 > avail)
+            _set_compact(compact)
+            cols, gap = _pick()
             for i, c in enumerate(vis):
                 col = i % cols
                 c.grid(row=i // cols, column=col, sticky="w",
@@ -7013,7 +7134,7 @@ class App:
         """更新某个通道的数据项（名称 / 单位 / 协议列变化时重建行，已有数值不清）
 
         titles：每行在「协议」列显示的名字（不给就用这个通道的默认名；
-                工业协议多台设备各写自己实际跑的协议名，不再都写「工业协议」）
+                PLC协议多台设备各写自己实际跑的协议名，不再都写「PLC协议」）
         """
         ch = self.chans[src]
         orig_names = list(names)                            # 改名/改单位都以原名为键
@@ -7461,9 +7582,9 @@ class App:
             except Exception:
                 pass
 
-    # ==================== 工具箱：Ping IP / 扫同网段 ====================
+    # ==================== 网络工具：Ping IP / 扫同网段 ====================
     def _cur_target_ip(self):
-        """当前页面的对端 IP，工具箱里当默认值（CAN 页没有就用最后填的 UDP 目标）"""
+        """当前页面的对端 IP，网络工具里当默认值（CAN 页没有就用最后填的 UDP 目标）"""
         try:
             if self.comm == "tcpc":
                 return self.tcpc_ip_var.get().strip()
@@ -7475,7 +7596,7 @@ class App:
             self, "tip_var", None) is not None else ""
 
     def _open_toolbox(self):
-        """右下角「工具箱」：弹出一个小窗，里头 Ping 一台机器 + 扫同网段在线设备"""
+        """右下角「网络工具」：弹出一个小窗，Ping 一台机器 + 扫同网段在线设备"""
         f = getattr(self, "tool_float", None)
         if f:
             try:
@@ -7491,65 +7612,66 @@ class App:
         top = tk.Toplevel(self.root)
         top.withdraw()
         self._style_toplevel(top)
-        top.title("工具箱")
+        top.title("网络工具")
         top.configure(bg=BG)
-        top.geometry("660x640")
-        top.minsize(540, 520)
+        top.geometry("680x580")
+        top.minsize(560, 460)
         try:
             top.iconbitmap(default=self._asset(ICON_NAME))
         except Exception:
             pass
 
-        # ---- Ping ----
+        # ---- Ping：标题 / 输入框 / 按钮 / 结果挤在一行，明细贴下面 ----
         c1 = tk.Frame(top, bg=PANEL)
         c1.pack(fill="x", padx=9, pady=(9, 0))
-        tk.Label(c1, text="Ping 一台机器", bg=PANEL, fg=TEXT,
-                 font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", padx=10,
-                                                               pady=(8, 2))
         r1 = tk.Frame(c1, bg=PANEL)
-        r1.pack(fill="x", padx=10, pady=(0, 8))
+        r1.pack(fill="x", padx=10, pady=(10, 6))
+        tk.Label(r1, text="Ping", bg=PANEL, fg=TEXT,
+                 font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
         ip_var = tk.StringVar(value=self._cur_target_ip() or "127.0.0.1")
-        ttk.Entry(r1, textvariable=ip_var, width=22, font=("Consolas", 10)).pack(
-            side="left")
+        ttk.Entry(r1, textvariable=ip_var, width=IP_COLS,
+                  font=("Consolas", 10)).pack(side="left", padx=(10, 6))
         res_lbl = tk.Label(r1, text="", bg=PANEL, fg=SUBTEXT, font=SMALL, anchor="w")
-        det = tk.Text(c1, height=6, bg=PANEL2, fg=TEXT, font=("Consolas", 9),
+        det = tk.Text(c1, height=4, bg=PANEL2, fg=TEXT, font=("Consolas", 9),
                       bd=0, highlightthickness=1, highlightbackground=BORDER,
                       wrap="none", padx=8, pady=6, state="disabled")
-        ttk.Button(r1, text="Ping", width=7,
+        ttk.Button(r1, text="Ping", width=6,
                    command=lambda: self._ping_go(ip_var.get(), res_lbl, det)).pack(
-            side="left", padx=(8, 0))
-        res_lbl.pack(side="left", padx=(8, 0))
-        det.pack(fill="x", padx=10, pady=(0, 8))
-        self._text_set(det, "点「Ping」看系统 ping 的原始输出")
+            side="left")
+        res_lbl.pack(side="left", padx=(10, 0))
+        det.pack(fill="x", padx=10, pady=(0, 9))
 
-        # ---- 扫网段（本段 / 跨网段） ----
+        # ---- 扫网段：标题行右侧放按钮，网段框拉满，格式说明缩成一行小字 ----
         c2 = tk.Frame(top, bg=PANEL)
         c2.pack(fill="both", expand=True, padx=9, pady=9)
-        tk.Label(c2, text="扫描在线设备（支持跨网段）", bg=PANEL, fg=TEXT,
-                 font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", padx=10,
-                                                               pady=(8, 2))
         me = self._local_ip()
         base0 = ".".join(me.split(".")[:3]) if me.count(".") == 3 else "192.168.1"
-        r2 = tk.Frame(c2, bg=PANEL)
-        r2.pack(fill="x", padx=10)
-        tk.Label(r2, text="网段", bg=PANEL, fg=SUBTEXT, font=TINY).pack(side="left")
         base_var = tk.StringVar(value=base0)
-        ttk.Entry(r2, textvariable=base_var, width=24,
-                  font=("Consolas", 10)).pack(side="left", padx=(6, 6))
+        self._scan_busy = False
+        self._scan_stop = False
+        self._scan_list = []
+        h2 = tk.Frame(c2, bg=PANEL)
+        h2.pack(fill="x", padx=10, pady=(10, 0))
+        tk.Label(h2, text="扫描在线设备", bg=PANEL, fg=TEXT,
+                 font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
+        ttk.Button(h2, text="停止", width=6,
+                   command=lambda: setattr(self, "_scan_stop", True)).pack(side="right")
+        ttk.Button(h2, text="扫描", width=7,
+                   command=lambda: self._scan_net(base_var.get())).pack(
+            side="right", padx=(0, 6))
+        r2 = tk.Frame(c2, bg=PANEL)
+        r2.pack(fill="x", padx=10, pady=(6, 0))
+        tk.Label(r2, text="网段", bg=PANEL, fg=SUBTEXT, font=TINY).pack(side="left")
+        ttk.Entry(r2, textvariable=base_var,
+                  font=("Consolas", 10)).pack(side="left", fill="x", expand=True,
+                                              padx=(6, 8))
+        tk.Label(r2, text="192.168.1 / .0/24 / .10-60", bg=PANEL, fg=SUBTEXT,
+                 font=TINY).pack(side="left")
         # 进度单独占一行：文字长（「扫描完成 · 找到 N 台」）也不会被右边按钮挤掉
         self._scan_lbl = tk.Label(c2, text="", bg=PANEL, fg=SUBTEXT, font=TINY,
                                   anchor="w")
         self._scan_lbl.pack(fill="x", padx=10, pady=(6, 0))
-        self._scan_busy = False
-        self._scan_stop = False
-        self._scan_list = []
-        ttk.Button(r2, text="停止", width=6,
-                   command=lambda: setattr(self, "_scan_stop", True)).pack(side="right")
-        ttk.Button(r2, text="扫描", width=7,
-                   command=lambda: self._scan_net(base_var.get())).pack(
-            side="right", padx=(0, 6))
-        self._scan_note("本机 %s · 可填 192.168.1 或 192.168.1.0/24 或 192.168.1.10-60，"
-                        "逗号隔开可扫多段" % me, SUBTEXT)
+        self._scan_note("本机 %s" % me, SUBTEXT)
 
         holder = tk.Frame(c2, bg=BG)
         holder.pack(fill="both", expand=True, padx=10, pady=(0, 10))
@@ -7569,9 +7691,8 @@ class App:
         tree.bind("<Double-1>", lambda e: self._scan_copy("ip"))
         tree.bind("<Control-c>", lambda e: self._scan_copy("ip"))
         tree.bind("<Control-C>", lambda e: self._scan_copy("ip"))
-        tk.Label(c2, text="右键一行可复制 IP；双击＝复制这一行；Ctrl+C＝复制选中",
-                 bg=PANEL, fg=SUBTEXT, font=TINY).pack(anchor="w", padx=10,
-                                                      pady=(6, 8))
+        tk.Label(c2, text="双击或右键复制 IP", bg=PANEL, fg=SUBTEXT,
+                 font=TINY).pack(anchor="w", padx=10, pady=(6, 8))
 
         self.tool_float = {"win": top, "ip_var": ip_var, "res": res_lbl, "det": det,
                            "base": base_var}
@@ -7583,6 +7704,338 @@ class App:
         f = getattr(self, "tool_float", None)
         self.tool_float = None
         self._scan_stop = True                  # 正在扫的话让后台线程早点收工
+        if f:
+            try:
+                f["win"].destroy()
+            except Exception:
+                pass
+
+    # ============ 进制转换：进制互转 / 十六进制↔浮点 / 进制↔ASCII ============
+    CONV_BASE = {"十进制": 10, "十六进制": 16, "二进制": 2, "八进制": 8}
+
+    @staticmethod
+    def _conv_int(text, base):
+        """文本 → 整数：容忍空格 / 逗号 / 下划线，认 0x 0b 0o 前缀，允许负号"""
+        s = (text or "").strip()
+        for ch in (" ", "\t", ",", "，", "_"):
+            s = s.replace(ch, "")
+        if not s:
+            raise ValueError("先填一个数值")
+        neg = s.startswith("-")
+        if neg:
+            s = s[1:]
+        for pre, b in (("0x", 16), ("0b", 2), ("0o", 8)):
+            if s.lower().startswith(pre):
+                s, base = s[2:], b
+                break
+        if not s:
+            raise ValueError("先填一个数值")
+        ok = {2: "01", 8: "01234567", 10: "0123456789",
+              16: "0123456789abcdefABCDEF"}.get(base, "0123456789")
+        bad = [c for c in s if c not in ok]
+        if bad:
+            raise ValueError("「%s」不是%s的数字"
+                             % (bad[0], {2: "二进制", 8: "八进制", 10: "十进制",
+                                         16: "十六进制"}.get(base, "这个进制")))
+        n = int(s, base)
+        return -n if neg else n
+
+    @staticmethod
+    def _conv_hex_bytes(text):
+        """十六进制文本 → bytes：容忍空格 / 逗号 / 0x 前缀 / 41-48 这种横杠写法"""
+        raw = (text or "").replace("0x", "").replace("0X", "")
+        s = "".join(c for c in raw if not c.isspace() and c not in ",，-_")
+        if not s:
+            raise ValueError("先填十六进制")
+        bad = [c for c in s if c not in "0123456789abcdefABCDEF"]
+        if bad:
+            raise ValueError("有非十六进制字符「%s」" % bad[0])
+        if len(s) % 2:
+            raise ValueError("位数是奇数（%d 位），每个字节要两位，如 41 48" % len(s))
+        return bytes.fromhex(s)
+
+    def _conv_copy(self, text):
+        """「复制」：把结果放进剪贴板"""
+        text = (text or "").strip()
+        if not text:
+            return
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+        except Exception:
+            pass
+
+    def _open_conv(self):
+        """状态栏「进制转换」：进制互转 + 十六进制↔浮点数 + 进制↔ASCII"""
+        f = getattr(self, "conv_float", None)
+        if f:
+            try:
+                if f["win"].winfo_exists():
+                    f["win"].deiconify()
+                    f["win"].lift()
+                    f["win"].focus_set()
+                    return f["win"]
+            except Exception:
+                pass
+            self.conv_float = None
+
+        top = tk.Toplevel(self.root)
+        top.withdraw()
+        self._style_toplevel(top)
+        top.title("进制转换")
+        top.configure(bg=BG)
+        top.minsize(600, 0)
+        top.resizable(True, False)
+        try:
+            top.iconbitmap(default=self._asset(ICON_NAME))
+        except Exception:
+            pass
+
+        def card(title):
+            c = tk.Frame(top, bg=PANEL)
+            c.pack(fill="x", padx=9, pady=(8, 0))
+            tk.Label(c, text=title, bg=PANEL, fg=TEXT, font=TITLE_FONT,
+                     anchor="w").pack(fill="x", padx=10, pady=(5, 3))
+            return c
+
+        def row_of(c):
+            r = tk.Frame(c, bg=PANEL)
+            r.pack(fill="x", padx=10, pady=(0, 4))
+            return r
+
+        def tag(parent, text):
+            lab = tk.Label(parent, text=text, bg=PANEL, fg=SUBTEXT, font=SMALL,
+                           width=7, anchor="w")
+            lab.pack(side="left")
+            return lab
+
+        def out_row(grid, i, name, var, lw=7):
+            """只读结果行：标签 + 值 + 复制"""
+            tk.Label(grid, text=name, bg=PANEL, fg=SUBTEXT, font=SMALL, width=lw,
+                     anchor="w").grid(row=i, column=0, sticky="w")
+            ttk.Entry(grid, textvariable=var, font=("Consolas", 10),
+                      state="readonly").grid(row=i, column=1, sticky="ew",
+                                             padx=(0, 6))
+            ttk.Button(grid, text="复制", width=4,
+                       command=lambda vv=var: self._conv_copy(vv.get())).grid(
+                row=i, column=2)
+
+        # ---- 1. 进制互转：填一个数，二 / 八 / 十 / 十六一起给 ----
+        c1 = card("进制互转")
+        r1 = row_of(c1)
+        tag(r1, "数值")
+        src_var = tk.StringVar(value="255")
+        src = ttk.Entry(r1, textvariable=src_var, width=28, font=("Consolas", 10))
+        src.pack(side="left", padx=(4, 8))
+        base_var = tk.StringVar(value="十进制")
+        base_cb = ttk.Combobox(r1, textvariable=base_var, width=7, state="readonly",
+                               values=("十进制", "十六进制", "二进制", "八进制"),
+                               font=SMALL)
+        base_cb.pack(side="left")
+
+        g1 = tk.Frame(c1, bg=PANEL)
+        g1.pack(fill="x", padx=10, pady=(0, 2))
+        g1.columnconfigure(1, weight=1)
+        outs = {}
+        for i, key, name in ((0, "dec", "十进制"), (1, "hex", "十六进制"),
+                             (2, "bin", "二进制"), (3, "oct", "八进制")):
+            outs[key] = tk.StringVar()
+            out_row(g1, i, name, outs[key])
+        note1 = tk.Label(c1, text="", bg=PANEL, fg=SUBTEXT, font=TINY, anchor="w")
+        note1.pack(fill="x", padx=10, pady=(2, 5))
+
+        def conv_upd(*_a):
+            for v in outs.values():
+                v.set("")
+            try:
+                n = self._conv_int(src_var.get(), self.CONV_BASE.get(base_var.get(), 10))
+            except ValueError as ex:
+                note1.configure(text=str(ex), fg=ERR)
+                return
+            note1.configure(text="改数值或换进制都实时算；可带 0x / 0b / 0o 前缀，负数也行",
+                            fg=SUBTEXT)
+            m = -n if n < 0 else n
+            sign = "-" if n < 0 else ""
+            outs["dec"].set(str(n))
+            outs["hex"].set(sign + format(m, "X"))
+            outs["bin"].set(sign + format(m, "b"))
+            outs["oct"].set(sign + format(m, "o"))
+
+        src.bind("<KeyRelease>", conv_upd)
+        base_cb.bind("<<ComboboxSelected>>", conv_upd)
+        conv_upd()
+
+        # ---- 2. 十六进制 ↔ 浮点数：原地互转，结果直接写进另一个框 ----
+        c2 = card("十六进制 ↔ 浮点数")
+        r2 = row_of(c2)
+        tag(r2, "十六进制")
+        hex_var = tk.StringVar(value="41 48 00 00")
+        ttk.Entry(r2, textvariable=hex_var, width=24,
+                  font=("Consolas", 10)).pack(side="left", padx=(4, 8))
+        prec_var = tk.StringVar(value="单精度")
+        ttk.Combobox(r2, textvariable=prec_var, width=6, state="readonly",
+                     values=("单精度", "双精度"),
+                     font=SMALL).pack(side="left", padx=(0, 6))
+        ord_var = tk.StringVar(value="大端")
+        ttk.Combobox(r2, textvariable=ord_var, width=5, state="readonly",
+                     values=("大端", "小端"), font=SMALL).pack(side="left")
+        ttk.Button(r2, text="转成浮点数", width=11,
+                   command=lambda: hex2flt()).pack(side="left", padx=(8, 0))
+
+        r3 = row_of(c2)
+        tag(r3, "浮点数")
+        flt_var = tk.StringVar(value="12.5")
+        ttk.Entry(r3, textvariable=flt_var, width=24,
+                  font=("Consolas", 10)).pack(side="left", padx=(4, 8))
+        ttk.Button(r3, text="转成十六进制", width=12,
+                   command=lambda: flt2hex()).pack(side="left")
+
+        note2 = tk.Label(c2, text="", bg=PANEL, fg=SUBTEXT, font=TINY, anchor="w")
+        note2.pack(fill="x", padx=10, pady=(2, 5))
+
+        def _need_bytes():
+            return 4 if prec_var.get() == "单精度" else 8
+
+        def _fmt_float(x, sig):
+            if x != x:
+                return "NaN"
+            if x in (float("inf"), float("-inf")):
+                return "∞" if x > 0 else "-∞"
+            return ("%." + str(sig) + "g") % x
+
+        def hex2flt():
+            """把十六进制框里的字节按精度 / 字节序解成浮点，直接写进浮点数框"""
+            try:
+                data = self._conv_hex_bytes(hex_var.get())
+            except ValueError as ex:
+                note2.configure(text=str(ex), fg=ERR)
+                return
+            need = _need_bytes()
+            if len(data) != need:
+                note2.configure(text="%s要 %d 字节，现在填了 %d 字节"
+                                % (prec_var.get(), need, len(data)), fg=ERR)
+                return
+            g = data[::-1] if ord_var.get() == "小端" else data
+            x = struct.unpack(">f" if need == 4 else ">d", g)[0]
+            flt_var.set(_fmt_float(x, 7 if need == 4 else 15))
+            note2.configure(text="%d 字节 · %s · %s → 结果已写进下面的浮点数框"
+                            % (need, prec_var.get(), ord_var.get()), fg=SUBTEXT)
+
+        def flt2hex():
+            """把浮点数框里的数按精度 / 字节序排成字节，直接写进十六进制框"""
+            try:
+                x = float(str(flt_var.get()).strip())
+            except Exception:
+                note2.configure(text="浮点数填错了：%s" % str(flt_var.get()).strip(),
+                                fg=ERR)
+                return
+            need = _need_bytes()
+            try:
+                b = struct.pack(">f" if need == 4 else ">d", x)
+            except (OverflowError, ValueError):
+                note2.configure(text="这个数单精度装不下，精度换成「双精度」再试", fg=ERR)
+                return
+            hex_var.set(" ".join("%02X" % c for c in (b[::-1] if ord_var.get() == "小端" else b)))
+            note2.configure(text="%s · %s → 结果已写进上面的十六进制框（%d 字节）"
+                            % (prec_var.get(), ord_var.get(), need), fg=SUBTEXT)
+
+        # ---- 3. 进制 ↔ ASCII：两边原地互转，进制下拉管「数值」框怎么写 ----
+        c3 = card("进制 ↔ ASCII")
+        r5 = row_of(c3)
+        tag(r5, "数值")
+        a_in = tk.StringVar(value="48 65 6C 6C 6F")
+        ttk.Entry(r5, textvariable=a_in, font=("Consolas", 10),
+                  width=26).pack(side="left", padx=(4, 8))
+        a_base = tk.StringVar(value="十六进制")
+        ttk.Combobox(r5, textvariable=a_base, width=7, state="readonly",
+                     values=("十六进制", "十进制", "二进制", "八进制"),
+                     font=SMALL).pack(side="left")
+        ttk.Button(r5, text="转 ASCII", width=9,
+                   command=lambda: num2ascii()).pack(side="left", padx=(8, 0))
+
+        r6 = row_of(c3)
+        tag(r6, "文本")
+        a_txt = tk.StringVar(value="Hello")
+        ttk.Entry(r6, textvariable=a_txt, font=("Consolas", 10)).pack(
+            side="left", fill="x", expand=True, padx=(4, 6))
+        ttk.Button(r6, text="转成进制", width=10,
+                   command=lambda: txt2num()).pack(side="left")
+
+        note3 = tk.Label(c3, text="", bg=PANEL, fg=SUBTEXT, font=TINY, anchor="w")
+        note3.pack(fill="x", padx=10, pady=(2, 5))
+
+        def _disp_byte(b, base):
+            """一个字节按进制怎么写：十六进制两位、二进制八位补齐、八进制三位"""
+            if base == 16:
+                return "%02X" % b
+            if base == 8:
+                return "%03o" % b
+            if base == 2:
+                return "%08d" % int(bin(b)[2:])
+            return "%d" % b
+
+        def _read_bytes():
+            """按选中的进制把「数值」框读成字节：一个总数字、或每字节空格 / 逗号分开都认"""
+            base = self.CONV_BASE.get(a_base.get(), 16)
+            text = (a_in.get() or "").strip()
+            if base == 16:
+                return self._conv_hex_bytes(text)      # 按字节对读，奇数位会提示
+            toks = [t for t in re.split(r"[\s,，]+", text) if t]
+            if not toks:
+                raise ValueError("先填一个数值")
+            vals = []
+            for t in toks:
+                n = self._conv_int(t, base)
+                if n < 0:
+                    raise ValueError("负数没有 ASCII 码，先填正数")
+                if n > 255:
+                    if len(toks) == 1:                 # 一个总数字：整段按大端拆字节
+                        return n.to_bytes(max(1, (n.bit_length() + 7) // 8), "big")
+                    raise ValueError("「%s」超过一个字节（最大 255）" % t)
+                vals.append(n)
+            return bytes(vals)
+
+        def num2ascii():
+            """数值框 → 文本框"""
+            try:
+                raw = _read_bytes()
+            except ValueError as ex:
+                note3.configure(text=str(ex), fg=ERR)
+                return
+            a_txt.set("".join(chr(b) if 32 <= b < 127 else "[%02X]" % b for b in raw))
+            note3.configure(text="%d 字节 → 已写进下面的文本框（控制字符写成 [0D] 这样）"
+                            % len(raw), fg=SUBTEXT)
+
+        def txt2num():
+            """文本框 → 数值框，按上面选的进制写（十 / 十六 / 二 / 八都行）"""
+            s = a_txt.get()
+            if not s:
+                note3.configure(text="先填要转的文本", fg=ERR)
+                return
+            base = self.CONV_BASE.get(a_base.get(), 16)
+            raw = s.encode("utf-8", "replace")
+            a_in.set(" ".join(_disp_byte(b, base) for b in raw))
+            note3.configure(text="按 UTF-8 编码 %d 字节 → 已写进上面的数值框（%s）"
+                            % (len(raw), a_base.get()), fg=SUBTEXT)
+
+        note3.configure(text="「转 ASCII」把数值写进文本框；「转成进制」把文本按上面选的进制写进数值框",
+                        fg=SUBTEXT)
+        note2.configure(text="算出来直接写进另一个框；精度 / 字节序按上面的下拉框",
+                        fg=SUBTEXT)
+        tk.Label(top, text="「复制」把结果放进剪贴板；十六进制可带空格，如 41 48 00 00",
+                 bg=BG, fg=SUBTEXT, font=TINY).pack(anchor="w", padx=12, pady=(5, 8))
+
+        self.conv_float = {"win": top, "src": src_var, "outs": outs, "base": base_var,
+                           "hex": hex_var, "flt": flt_var, "prec": prec_var,
+                           "ord": ord_var, "a_in": a_in, "a_base": a_base,
+                           "a_txt": a_txt}
+        top.protocol("WM_DELETE_WINDOW", self._close_conv)
+        self._top_show(top)
+        return top
+
+    def _close_conv(self):
+        f = getattr(self, "conv_float", None)
+        self.conv_float = None
         if f:
             try:
                 f["win"].destroy()
@@ -8133,7 +8586,7 @@ class App:
                   justify="center").pack(side="left", padx=(4, 0))
 
         btns = tk.Frame(edit, bg=PANEL)
-        btns.pack(fill="x", padx=8, pady=(2, 8))
+        btns.pack(fill="x", padx=8, pady=(2, 5))
         ttk.Button(btns, text="添加", width=7, style="Accent.TButton",
                    command=self._def_add).pack(side="left")
         ttk.Button(btns, text="更新选中", width=9, command=self._def_update).pack(side="left", padx=6)
@@ -10377,19 +10830,27 @@ class App:
         bar = tk.Frame(self.root, bg=PANEL, height=28)
         bar.pack(side="bottom", fill="x")
         bar.pack_propagate(False)
-        self.stat_left = tk.Label(bar, text="就绪 · 设好端口后点「开始监听」", bg=PANEL,
+        self.stat_left = tk.Label(bar, text="就绪", bg=PANEL,
                                   fg=SUBTEXT, font=SMALL, anchor="w")
         self.stat_left.pack(side="left", padx=14)
         self.stat_right = tk.Label(bar, text="收包 0 · 解析 0 · 丢弃 0", bg=PANEL,
                                    fg=SUBTEXT, font=("Consolas", 9))
-        # 工具箱：先 pack 的靠最右，挂在统计标签之后
-        self.tool_btn = tk.Label(bar, text=" 工具箱 ", bg=PANEL2, fg=TEXT, font=TINY,
+        # 网络工具：先 pack 的靠最右，挂在统计标签之后
+        self.tool_btn = tk.Label(bar, text=" 网络工具 ", bg=PANEL2, fg=TEXT, font=TINY,
                                  cursor="hand2", padx=6, pady=2,
                                  highlightthickness=1, highlightbackground=BORDER)
         self.tool_btn.pack(side="right", padx=(0, 10))
         self.tool_btn.bind("<Button-1>", lambda e: self._open_toolbox())
         self.tool_btn.bind("<Enter>", lambda e: self.tool_btn.configure(bg="#26303c"))
         self.tool_btn.bind("<Leave>", lambda e: self.tool_btn.configure(bg=PANEL2))
+        # 进制转换：跟「网络工具」并排，挂在它左边
+        self.conv_btn = tk.Label(bar, text=" 进制转换 ", bg=PANEL2, fg=TEXT, font=TINY,
+                                 cursor="hand2", padx=6, pady=2,
+                                 highlightthickness=1, highlightbackground=BORDER)
+        self.conv_btn.pack(side="right", padx=(0, 6))
+        self.conv_btn.bind("<Button-1>", lambda e: self._open_conv())
+        self.conv_btn.bind("<Enter>", lambda e: self.conv_btn.configure(bg="#26303c"))
+        self.conv_btn.bind("<Leave>", lambda e: self.conv_btn.configure(bg=PANEL2))
         self.stat_right.pack(side="right", padx=(0, 14))
 
     @staticmethod
@@ -10617,7 +11078,7 @@ class App:
             nv = tk.StringVar(value={"udp": "UDP", "tcp": "TCP",
                                      "both": "两者"}.get(net, "两者"))
             data = {"prof": dict(prof or {})}
-            ttk.Entry(fr, textvariable=iv, font=MONO, width=19).pack(
+            ttk.Entry(fr, textvariable=iv, font=MONO, width=IP_COLS).pack(
                 side="left", padx=(8, 6))
             lab = tk.Label(fr, text=self._prof_summary(data["prof"]), bg=PANEL,
                            fg=TEXT, font=SMALL, width=20, anchor="w")
@@ -10747,7 +11208,7 @@ class App:
             rec = {"frame": fr, "ip": iv, "net": nv, "prof": dict(prof or {}), "lab": None}
 
             # 一行排完：IP 框（短）→ 设置… → 生效于 下拉 → 右侧摘要 + 删除
-            ent = ttk.Entry(fr, textvariable=iv, font=MONO, width=14)
+            ent = ttk.Entry(fr, textvariable=iv, font=MONO, width=IP_COLS)
             ent.pack(side="left")
             ttk.Button(fr, text="设置…", width=6,
                        command=lambda: open_prof()).pack(side="left", padx=(5, 0))
@@ -11145,7 +11606,7 @@ class App:
             refresh_defs()
 
         rb = tk.Frame(ed, bg=PANEL)
-        rb.pack(fill="x", padx=8, pady=(2, 8))
+        rb.pack(fill="x", padx=8, pady=(2, 5))
         ttk.Button(rb, text="添加", width=7, style="Accent.TButton",
                    command=d_add).pack(side="left")
         ttk.Button(rb, text="更新选中", width=9, command=d_update).pack(
@@ -11372,7 +11833,18 @@ class App:
                     rec["prof"] = dict(prof or {})
                     rec["lab"].configure(text=self._sp_row_lab(rec))
                     self._spcfg_commit()
-                self._sp_setup_win(rec, ok)
+                try:
+                    self._sp_setup_win(rec, ok)
+                except Exception:                 # 打不开就说话，别只闪一下就没影了
+                    import traceback as _tb
+                    err = _tb.format_exc()
+                    print(err, file=sys.stderr)
+                    try:
+                        self._warn_box("端口设置",
+                                       "这个端口的配置窗没能打开：\n"
+                                       + err.strip().splitlines()[-1])
+                    except Exception:
+                        pass
 
             def toggle():
                 port = rec["port"].get().strip()
@@ -12345,8 +12817,8 @@ class App:
         port_name = rec["port"].get().strip() or "新端口"
 
         top = tk.Toplevel(self.root)
+        top.withdraw()            # 先藏：_style_toplevel 里要刷一次，露着会在默认位置闪个空白小窗
         self._style_toplevel(top)
-        top.withdraw()                  # 先藏起来，摆好位置再显示：不然会闪一下小窗
         top.title("端口配置 · %s" % port_name)
         top.configure(bg=BG)
         top.transient(self.root)
@@ -12429,8 +12901,8 @@ class App:
 
         # ================= 配置弹窗（勾上的协议各填各的） =================
         cfgw = tk.Toplevel(self.root)
+        cfgw.withdraw()            # 先藏：_style_toplevel 里要刷一次，露着会在默认位置闪个空白小窗
         self._style_toplevel(cfgw)
-        cfgw.withdraw()
         cfgw.configure(bg=BG)
         cfgw.transient(top)
         cfgw.title("配置 · %s" % port_name)
@@ -12504,8 +12976,8 @@ class App:
                 "frame": "", "on": True, "poll": "200", "kind": "u16",
                 "scale": "1", "bias": "0", "order": "ABCD", "names": "", "units": ""}
             w = tk.Toplevel(self.root)
+            w.withdraw()            # 先藏：_style_toplevel 里要刷一次，露着会在默认位置闪个空白小窗
             self._style_toplevel(w)
-            w.withdraw()                # 摆好再显示，免得闪一下
             w.title("报文" + ("（修改）" if i is not None else "（添加）"))
             w.configure(bg=BG)
             w.transient(cfgw)
@@ -12698,8 +13170,8 @@ class App:
                     "poll": "500", "on": True, "kind": "u16",
                     "scale": "1", "bias": "0", "order": "ABCD"})
             w = tk.Toplevel(self.root)
+            w.withdraw()            # 先藏：_style_toplevel 里要刷一次，露着会在默认位置闪个空白小窗
             self._style_toplevel(w)
-            w.withdraw()
             w.title(("三菱 FX" if kind == "fx" else "三菱 Q/L") +
                     ("地址（修改）" if i is not None else "地址（添加）"))
             w.configure(bg=BG)
@@ -13188,7 +13660,7 @@ class App:
             refresh_defs()
 
         rb = tk.Frame(ed, bg=PANEL)
-        rb.pack(fill="x", padx=8, pady=(2, 8))
+        rb.pack(fill="x", padx=8, pady=(2, 5))
         ttk.Button(rb, text="添加", width=7, style="Accent.TButton",
                    command=d_add).pack(side="left")
         ttk.Button(rb, text="更新选中", width=9, command=d_update).pack(side="left", padx=6)
@@ -13366,20 +13838,18 @@ class App:
 
         top.protocol("WM_DELETE_WINDOW", close_all)
 
-        top.update_idletasks()
-        tw = max(700, min(top.winfo_reqwidth() + 8,
-                          int(top.winfo_screenwidth()) - 80))
-        th = max(380, min(top.winfo_reqheight(), max(320, top.winfo_screenheight() - 120)))
-        top.geometry("%dx%d" % (tw, min(th, 900)))
-        x = self.root.winfo_rootx() + (self.root.winfo_width() - tw) // 2
-        y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - 480) // 4)
-        top.geometry("+%d+%d" % (max(0, x), max(0, y)))
-        top.deiconify()                 # 位置都算好了再露出来
         try:
-            top.lift()
-            top.focus_set()
+            top.update_idletasks()
+            tw = max(700, min(top.winfo_reqwidth() + 8,
+                              int(top.winfo_screenwidth()) - 80))
+            th = max(380, min(top.winfo_reqheight(), max(320, top.winfo_screenheight() - 120)))
+            top.geometry("%dx%d" % (tw, min(th, 900)))
+            x = self.root.winfo_rootx() + (self.root.winfo_width() - tw) // 2
+            y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - 480) // 4)
+            top.geometry("+%d+%d" % (max(0, x), max(0, y)))
         except Exception:
             pass
+        self._top_show(top)             # 尺寸位置都算好了再一次性露出来（不必再担心一闪而过）
         return top
 
     def _ui_group(self, parent, text):
@@ -13610,11 +14080,12 @@ class App:
                 self._stop_tcps()
             else:
                 self._start_tcps()
-        elif self.comm == "ind":
-            if any(self._alive(t) for t in (getattr(self, "ind_th", None) or {}).values()):
-                self._ind_stop()
+        elif self.comm in ("ind", "ua"):
+            ch = self.comm
+            if any(self._alive(t) for t in (self._plc_g(ch, "th", {}) or {}).values()):
+                self._ind_stop(ch)
             else:
-                self._ind_start()
+                self._ind_start(ch)
         elif self.comm == "can":
             if getattr(self, "can_backend", None) is not None:
                 self._stop_can()
@@ -14506,21 +14977,51 @@ class App:
         self._apply_values(src, vals)
 
 
-    # ==================== 工业协议（S7 / 三菱 MC / 汇川 / 信捷 / OPC UA） ====================
+    # ==================== PLC协议（S7 / 三菱 MC / OPC UA） ====================
     IND_PROTOS = (("s7", "西门子 S7", 102, "机架/槽位 + DB/区 + 字节地址，ISO-on-TCP"),
                   ("mc3e", "三菱 MC 3E", 5000, "二进制 3E 帧，批量读 D/M/X/Y/R…"),
                   ("mc4e", "三菱 MC 4E", 5000, "二进制 4E 帧（带序列号），多站多用"),
-                  ("mc1e", "三菱 MC 1E", 5001, "A 兼容 1E 帧，老 Q/L 系列常用"),
-                  ("invt", "汇川 Easy 以太网", 502, "Modbus TCP 帧读寄存器 / 线圈"),
-                  ("xinje", "信捷 XD / XinJE", 502, "Modbus TCP 帧读寄存器 / 线圈"),
-                  ("ua", "OPC UA", 4840, "opc.tcp:// 地址 + NodeId 读值（匿名/无加密）"))
+                  ("mc1e", "三菱 MC 1E", 5001, "A 兼容 1E 帧，老 Q/L 系列常用"))
+    # OPC UA 已经搬到主界面第 ⑧ 页自己配，不再混在 PLC 页的协议表里；
+    # 协议名 / 默认端口还留着给引擎和摘要用
     IND_PROTO_NAME = {k: n for k, n, _p, _d in IND_PROTOS}
+    IND_PROTO_NAME["ua"] = "OPC UA"
     IND_PROTO_PORT = {k: p for k, _n, p, _d in IND_PROTOS}
+    IND_PROTO_PORT["ua"] = 4840
 
-    def _ind_all(self):
-        if not hasattr(self, "ind_devs"):
-            self.ind_devs = []
-        return self.ind_devs
+    def _ind_all(self, ch="ind"):
+        """这一路的设备表：ind = PLC 协议页，ua = OPC UA 页"""
+        name = "ind_devs" if ch == "ind" else "ua_devs"
+        if not hasattr(self, name):
+            setattr(self, name, [])
+        return getattr(self, name)
+
+    @staticmethod
+    def _plc_attr(ch, what):
+        """ind/ua + 类别 → 属性名（th=线程表 / cur=当前配置 / flags=停止信号 / rows=最近一次的值）
+
+        ind 一路沿用老名字（ind_th / _ind_cur / _ind_stop_flags / _ind_rows），
+        ua 一路是 ua_th / _ua_cur / _ua_stop_flags / _ua_rows，两页互不干扰。
+        """
+        return ("%s_th" % ch) if what == "th" else ("_%s_%s" % (ch, what))
+
+    def _plc_g(self, ch, what, dflt=None):
+        v = getattr(self, self._plc_attr(ch, what), None)
+        return dflt if v is None else v
+
+    def _plc_s(self, ch, what, val):
+        setattr(self, self._plc_attr(ch, what), val)
+
+    def _plc_card(self, ch):
+        """左栏那张设备卡的控件（frame / rows / add / sync / hint）"""
+        return ((getattr(self, "_plc_cards", None) or {}).get(ch) or {})
+
+    def _plc_row_label(self, rec, ch="ind"):
+        """设备行下面那行摘要：PLC 页写协议名，OPC UA 页写节点数"""
+        if ch == "ua":
+            n = len(rec.get("items") or [])
+            return ("OPC UA · %d 个节点" % n) if n else "OPC UA · 还没加 NodeId"
+        return self.IND_PROTO_NAME.get(rec.get("proto"), "未选协议") or "未选协议"
 
     @staticmethod
     def _ind_items_text(dev):
@@ -14729,8 +15230,8 @@ class App:
         byte0 = (start0 // 8) if dtype0 == "BIT" else start0
         bit0 = (start0 % 8) if dtype0 == "BIT" else 0
         w = tk.Toplevel(self.root)
+        w.withdraw()            # 先藏：_style_toplevel 里要刷一次，露着会在默认位置闪个空白小窗
         self._style_toplevel(w)
-        w.withdraw()
         w.title("S7 读取项（修改）" if is_edit else "S7 读取项（添加）")
         w.configure(bg=BG)
         w.transient(parent)
@@ -14835,7 +15336,7 @@ class App:
                 dev, cv.get().strip() or "1",
                 "点" if t_ == "BIT" else "（%s）" % t_, extra))
             try:
-                w.after_idle(fit)
+                fit(); w.after_idle(fit)
             except Exception:
                 pass
 
@@ -14844,7 +15345,9 @@ class App:
             try:
                 if not w.winfo_exists():
                     return
-                need = max(540, w.winfo_reqwidth() + 26)
+                w.update_idletasks()          # 先把这轮 pack 算完，再量宽度，不然量到的是旧尺寸
+                need = min(max(540, w.winfo_reqwidth() + 26),
+                           max(420, w.winfo_screenwidth() - 80))
                 if need > w.winfo_width():
                     w.geometry("%dx%d" % (need, max(220, w.winfo_height())))
             except Exception:
@@ -14854,7 +15357,7 @@ class App:
             _var.trace_add("write", sync_ui)
         sync_ui()
         try:
-            w.after_idle(fit)
+            fit(); w.after_idle(fit)
         except Exception:
             pass
 
@@ -14938,8 +15441,8 @@ class App:
         return w
 
     IND_ITEM_KIND = {"s7": "s7", "mc3e": "mc", "mc4e": "mc", "mc1e": "mc",
-                     "invt": "mb", "xinje": "mb", "ua": "ua"}
-    # 工业协议（MC 3E/4E/1E）读取项可选的软元件：跟串口 FX / Q-L 那两张表分开，别互相压
+                     "ua": "ua"}
+    # PLC协议（MC 3E/4E/1E）读取项可选的软元件：跟串口 FX / Q-L 那两张表分开，别互相压
     IND_MC_DEVS = ("D", "W", "R", "ZR", "SD", "TN", "CN", "M", "X", "Y", "B", "F", "SM")
     IND_MC_BIT = ("M", "X", "Y", "B", "F", "SM")
     FUNC_LABELS = {"3": "03 保持寄存器 4xxxx",
@@ -15007,7 +15510,8 @@ class App:
         return {"name": nm, "dev": "", "addr": addr, "count": cnt, "poll": pol,
                 "func": str(cls._ind_item_func(it, par))}
 
-    def _ind_item_win(self, proto, parent, cur, on_ok, par=None, auto_name=None, default=None):
+    def _ind_item_win(self, proto, parent, cur, on_ok, par=None, auto_name=None, default=None,
+                      dev=None):
         """读取项弹窗（三菱 MC / Modbus 类 / OPC UA 各一套字段，跟 S7 那个一个套路：
         填好点「保存」才进表，不再按行敲文本）"""
         kd = self.IND_ITEM_KIND.get(proto, "mb")
@@ -15019,8 +15523,8 @@ class App:
         src = dict(cur or default or {})
         par = par or {}
         w = tk.Toplevel(self.root)
+        w.withdraw()            # 先藏：_style_toplevel 里要刷一次，露着会在默认位置闪个空白小窗
         self._style_toplevel(w)
-        w.withdraw()
         titles = {"mc": "三菱 MC 读取项", "mb": "Modbus 读取项", "ua": "OPC UA 读取项"}
         w.title(("%s（修改）" if is_edit else "%s（添加）") % titles[kd])
         w.configure(bg=BG)
@@ -15055,6 +15559,8 @@ class App:
         else:
             tk.Label(r1, text="NodeId", bg=PANEL, fg=SUBTEXT, font=SMALL).pack(side="left")
             ttk.Entry(r1, textvariable=nidv, font=MONO, width=42).pack(side="left", padx=(3, 10))
+            ttk.Button(r1, text="浏览…", width=7,
+                       command=lambda: self._ua_browse_win(w, dev, par, nidv)).pack(side="left")
 
         r2 = tk.Frame(box, bg=PANEL)
         r2.pack(fill="x", padx=8, pady=(0, 5))
@@ -15079,7 +15585,9 @@ class App:
             try:
                 if not w.winfo_exists():
                     return
-                need = max(560, w.winfo_reqwidth() + 26)
+                w.update_idletasks()          # 同上：先算完布局再量，按真实需要的宽度长窗
+                need = min(max(560, w.winfo_reqwidth() + 26),
+                           max(420, w.winfo_screenwidth() - 80))
                 if need > w.winfo_width():
                     w.geometry("%dx%d" % (need, max(200, w.winfo_height())))
             except Exception:
@@ -15121,7 +15629,7 @@ class App:
                 pv_lbl.configure(text=("读节点：%s" % nid) if nid
                                  else "NodeId 要填，例：ns=2;s=Machine.Speed")
             try:
-                w.after_idle(fit)
+                fit(); w.after_idle(fit)
             except Exception:
                 pass
 
@@ -15129,7 +15637,7 @@ class App:
             _v.trace_add("write", sync_ui)
         sync_ui()
         try:
-            w.after_idle(fit)
+            fit(); w.after_idle(fit)
         except Exception:
             pass
 
@@ -15217,8 +15725,6 @@ class App:
         "mc1e": (("net", "网络号（0）", "0"), ("pc", "PC 号（FF）", "FF"),
                  ("io", "目标 IO（03FF）", "03FF"), ("station", "站号（0）", "0"),
                  ("trans", "传输", "自动", ["自动", "TCP", "UDP"])),
-        "invt": (("unit", "单元号（1）", "1"), ("func", "功能码（3）", "3")),
-        "xinje": (("unit", "单元号（1）", "1"), ("func", "功能码（3）", "3")),
         "ua": (("user", "用户名", ""), ("pwd", "密码", ""),
                ("url", "端点 URL", "")),
     }
@@ -15236,32 +15742,50 @@ class App:
         "mc1e": "点「添加」：选软元件（D / W / R / ZR / M / X / Y / B / F / SM / SD / TN / CN）、"
                 "填起始地址（软元件号，D100 就填 100）、数量、周期。位软元件（M/X/Y/B/F/SM）按"
                 "「点」读，字软元件按「寄存器」读；一条一个软元件，要多段地址就多加几条",
-        "invt": "点「添加」：选功能码（03 保持寄存器 / 04 输入寄存器 / 01 线圈 / 02 离散输入）、"
-                "填起始地址、数量、周期。地址按 0 基数填，也可以直接填 40001 这种 4xxxx 写法，"
-                "会自动换算（40001 → 0）。功能码按条记，同一台能同时读寄存器和线圈",
-        "xinje": "点「添加」：选功能码（03 保持寄存器 / 04 输入寄存器 / 01 线圈 / 02 离散输入）、"
-                 "填起始地址（信捷寄存器按十进制地址填）、数量、周期。也认 40001 这种 4xxxx 写法",
         "ua": "点「添加」填 NodeId（例：ns=2;s=Machine.Speed），一条读一个节点；"
               "节点写错只算这一条失败，不影响别的条",
     }
 
-    def _build_ind_card(self):
-        """左栏「工业协议 · 按 IP 配置」：跟 UDP 的「协议配置」一个样式
+    def _build_ind_card(self, ch="ind"):
+        """左栏「PLC协议 / OPC UA · 按 IP 配置」：跟 UDP 的「协议配置」一个样式
 
-        一行一台设备：IP 框 + 端口框 + 「设置…」+ 协议摘要 + 「删除」；
-        改动即时写进 self.ind_devs 并存盘，不用再点保存。
+        一行一台设备：IP 框 + 端口框 + 「设置…」+ 摘要 + 「删除」；
+        改动即时写进这一路的设备表（ind_devs / ua_devs）并存盘，不用再点保存。
         """
-        if getattr(self, "frame_ind", None) is not None:
+        cards = getattr(self, "_plc_cards", None)
+        if cards is None:
+            cards = self._plc_cards = {}
+        if (cards.get(ch) or {}).get("frame") is not None:
             return
+        ua = ch == "ua"
+        card = cards[ch] = {"rows": []}
+        dport = 4840 if ua else 102
+        dproto = "ua" if ua else ""
         parent = self.frame_ipcfg.master
-        f = self._section(parent, "工业协议 · 按 IP 配置", pady=(0, GAP))
-        self.frame_ind = f
+        f = self._section(parent, "OPC UA · 按 IP 配置" if ua else "PLC协议 · 按 IP 配置",
+                          pady=(0, GAP))
+        card["frame"] = f
+        if ua:
+            self.frame_ua = f
+        else:
+            self.frame_ind = f
         b = f.body
-        _ui_text(b, "一行一台设备：填 IP 与端口，点「设置…」选协议（S7 / 三菱 MC 3E·4E·1E / "
-                    "汇川 / 信捷 / OPC UA）再填它的连接参数与地址表；点「开始轮询」按地址表读。",
-                 font=TINY, justify="left",
-                 wraplength=max(180, int(getattr(self, "left_w", LEFT_W)) - 2 * PAD - 26)
-                 ).pack(anchor="w", pady=(0, 5))
+        _say = _ui_text(b, ("每行一个 OPC UA 服务端：填IP、端口，「设置…」填端点 / 账号，"
+                            "再「添加」NodeId，点「开始轮询」读。"
+                            if ua else
+                            "每行一台设备：填IP、端口，「设置…」选协议。\n"
+                            "再填地址表，点「开始轮询」读。"),
+                        font=TINY, justify="left",
+                        wraplength=max(180, int(getattr(self, "left_w", LEFT_W)) - 2 * PAD - 26))
+        _say.pack(anchor="w", pady=(0, 5))
+
+        def _fit_say(_e=None):
+            # 左栏宽度是可拖的：按卡片实际宽度重新折行，别按建窗那一刻猜的数
+            try:
+                _say.configure(wraplength=max(160, b.winfo_width() - 8))
+            except Exception:
+                pass
+        b.bind("<Configure>", _fit_say, add="+")
 
         box = tk.Frame(b, bg=PANEL2, highlightthickness=1, highlightbackground=BORDER)
         box.pack(fill="x")
@@ -15283,13 +15807,18 @@ class App:
                 want = min(max(46, inner.winfo_reqheight() + 4), 132)
                 if int(cv.cget("height")) != want:
                     cv.configure(height=want)
+                # 装得下就别画那条滚动条：1 台设备时右边一条黑条很难看
+                need_sb = inner.winfo_reqheight() + 4 > 132
+                if need_sb and not sb.winfo_ismapped():
+                    sb.pack(side="right", fill="y")
+                elif not need_sb and sb.winfo_ismapped():
+                    sb.pack_forget()
             except Exception:
                 pass
 
         inner.bind("<Configure>", sync)
         cv.bind("<Configure>", sync)
-        self._indcfg_rows = []
-        self._indcfg_sync = sync
+        card["sync"] = sync
 
         def add_row(dev=None, commit=False):
             d = dict(dev or {})
@@ -15298,91 +15827,105 @@ class App:
             iv = tk.StringVar(value=str(d.get("ip") or ""))
             pv = tk.StringVar(value=str(d.get("port") or ""))
             rec = {"frame": fr, "ip": iv, "port": pv,
-                   "proto": str(d.get("proto") or ""),
+                   "proto": str(d.get("proto") or dproto),
                    "params": dict(d.get("params") or {}),
                    "items": [dict(x) for x in (d.get("items") or [])], "lab": None}
-            ttk.Entry(fr, textvariable=iv, font=MONO, width=12).pack(side="left")
-            tk.Label(fr, text=":", bg=PANEL2, fg=SUBTEXT, font=TINY).pack(side="left")
-            ttk.Entry(fr, textvariable=pv, font=MONO, width=5).pack(side="left")
-            ttk.Button(fr, text="设置…", width=6,
-                       command=lambda: self._ind_setup_win(rec)).pack(side="left", padx=(5, 0))
+            ttk.Entry(fr, textvariable=iv, font=MONO, width=IP_COLS).grid(
+                row=0, column=0, sticky="w")
+            tk.Label(fr, text=":", bg=PANEL2, fg=SUBTEXT, font=TINY).grid(
+                row=0, column=1, padx=(3, 3))
+            ttk.Entry(fr, textvariable=pv, font=MONO, width=5).grid(row=0, column=2)
+            ttk.Button(fr, text="设置…", width=5,
+                       command=lambda: self._ind_setup_win(rec, ch)).grid(
+                row=0, column=3, padx=(5, 0))
+            ttk.Button(fr, text="设置…", width=5,
+                       command=lambda: self._ind_setup_win(rec, ch)).grid(
+                row=0, column=3, padx=(5, 0))
+            # 删除跟在「设置…」后面（行宽 407、内容只占 284，放得下）
             tk.Button(fr, text="删除", font=TINY, bg=PANEL2, fg=SUBTEXT, bd=0,
-                      activebackground=BORDER, activeforeground=TEXT, padx=6,
+                      activebackground=BORDER, activeforeground=TEXT, padx=4,
                       cursor="hand2",
-                      command=lambda: (self._indcfg_rows.remove(rec), fr.destroy(), sync(),
-                                       self._ind_commit())).pack(side="right")
-            lab = tk.Label(fr, text=(self.IND_PROTO_NAME.get(rec["proto"], "未选协议")),
-                           bg=PANEL2, fg=SUBTEXT, font=TINY, anchor="e")
-            lab.pack(side="right", padx=(4, 6))
+                      command=lambda: (card["rows"].remove(rec), fr.destroy(), sync(),
+                                       self._ind_commit(ch))).grid(row=0, column=4, padx=(6, 0))
+            lab = tk.Label(fr, text=self._plc_row_label(rec, ch),
+                           bg=PANEL2, fg=SUBTEXT, font=TINY, anchor="w")
+            lab.grid(row=1, column=0, columnspan=5, sticky="w", pady=(1, 0))
             rec["lab"] = lab
-            for _w in (fr.winfo_children()[0], fr.winfo_children()[1 + 0]):
-                pass
-            iv.trace_add("write", lambda *_a: None)
+            fr.columnconfigure(0, weight=0)   # IP 框固定 15 字（装得下 255.255.255.255），不再吃满整行
+            fr.columnconfigure(5, weight=1)   # 富余宽度留给最右边那列空地，控件都跟在 IP 框后面
             for _e in fr.winfo_children():
                 if _e.winfo_class() in ("TEntry", "Entry"):
-                    _e.bind("<FocusOut>", lambda _x: self._ind_commit())
-                    _e.bind("<Return>", lambda _x: self._ind_commit())
-            self._indcfg_rows.append(rec)
+                    _e.bind("<FocusOut>", lambda _x: self._ind_commit(ch))
+                    _e.bind("<Return>", lambda _x: self._ind_commit(ch))
+            card["rows"].append(rec)
             if commit:
-                self._ind_commit()
+                self._ind_commit(ch)
             return rec
 
-        for d in self._ind_all():
+        for d in self._ind_all(ch):
             add_row(d)
-        if not self._indcfg_rows:
-            add_row({"ip": "", "port": 102, "proto": ""})
-        self._indcfg_add = add_row
+        if not card["rows"]:
+            add_row({"ip": "", "port": dport, "proto": dproto})
+        card["add"] = add_row
 
         tb = tk.Frame(b, bg=PANEL)
         tb.pack(fill="x", pady=(5, 0))
         ttk.Button(tb, text="添加一行", width=9,
-                   command=lambda: (add_row({"ip": "", "port": 102, "proto": ""}), sync())).pack(
-            side="left")
-        self.ind_hint = tk.Label(tb, text="", bg=PANEL, fg=SUBTEXT, font=TINY)
-        self.ind_hint.pack(side="left", padx=(8, 0))
-        self._ind_refresh()
+                   command=lambda: (add_row({"ip": "", "port": dport, "proto": dproto}),
+                                    sync())).pack(side="left")
+        hint = tk.Label(tb, text="", bg=PANEL, fg=SUBTEXT, font=TINY)
+        hint.pack(side="left", padx=(8, 0))
+        card["hint"] = hint
+        if not ua:
+            self.ind_hint = hint
+        self._ind_refresh(ch)
         self.root.after(60, sync)
 
-    def _ind_refresh(self):
-        """把 self.ind_devs 重新铺进「工业协议 · 按 IP 配置」卡片"""
-        add = getattr(self, "_indcfg_add", None)
+    def _ind_refresh(self, ch="ind"):
+        """把这一路的设备表重新铺进左栏卡片"""
+        card = self._plc_card(ch)
+        add = card.get("add")
         if add is None:
             return
-        for rec in list(getattr(self, "_indcfg_rows", None) or []):
+        for rec in list(card.get("rows") or []):
             try:
                 rec["frame"].destroy()
             except Exception:
                 pass
-        self._indcfg_rows = []
-        for d in self._ind_all():
+        card["rows"] = []
+        for d in self._ind_all(ch):
             add(d)
-        if not self._indcfg_rows:
-            add({"ip": "", "port": 102, "proto": ""})
+        if not card["rows"]:
+            add({"ip": "", "port": (4840 if ch == "ua" else 102),
+                 "proto": ("ua" if ch == "ua" else "")})
         try:
-            self._indcfg_sync()
+            (card.get("sync") or (lambda: None))()
         except Exception:
             pass
-        self._ind_refresh_hint()
+        self._ind_refresh_hint(ch)
 
-    def _ind_refresh_hint(self):
-        lab = getattr(self, "ind_hint", None)
+    def _ind_refresh_hint(self, ch="ind"):
+        card = self._plc_card(ch)
+        lab = card.get("hint")
         if lab is None:
             return
-        n = len([1 for r in (getattr(self, "_indcfg_rows", None) or [])
-                 if r["ip"].get().strip()])
-        ready = len([1 for r in (getattr(self, "_indcfg_rows", None) or [])
-                     if r["ip"].get().strip() and r["items"]])
+        rows = card.get("rows") or []
+        n = len([1 for r in rows if r["ip"].get().strip()])
+        ready = len([1 for r in rows if r["ip"].get().strip() and r["items"]])
         if not n:
-            lab.configure(text="还没有设备：点「添加一行」填 IP", fg=WARN)
+            lab.configure(text=("还没有服务端：点「添加一行」填 IP" if ch == "ua"
+                                else "还没有设备：点「添加一行」填 IP"), fg=WARN)
         elif not ready:
-            lab.configure(text="%d 台设备，都还没地址表：点「设置…」填一条" % n, fg=WARN)
+            lab.configure(text=("%d 台，都还没 NodeId：点「设置…」加一条" if ch == "ua"
+                                else "%d 台设备，都还没地址表：点「设置…」填一条") % n, fg=WARN)
         else:
-            lab.configure(text="%d 台设备，%d 台有地址表" % (n, ready), fg=SUBTEXT)
+            lab.configure(text="%d 台设备，%d 台有读取表" % (n, ready), fg=SUBTEXT)
 
-    def _ind_commit(self):
-        """卡片 → self.ind_devs：空 IP 丢掉，别的原样写回，存盘 + 刷新提示"""
+    def _ind_commit(self, ch="ind"):
+        """卡片 → 设备表：空 IP 丢掉，别的原样写回，存盘 + 刷新提示"""
+        card = self._plc_card(ch)
         out, seen = [], set()
-        for rec in (getattr(self, "_indcfg_rows", None) or []):
+        for rec in (card.get("rows") or []):
             ip = rec["ip"].get().strip()
             if not ip or ip in seen:
                 continue
@@ -15392,48 +15935,209 @@ class App:
             except Exception:
                 port = 0
             if not port:
-                port = self.IND_PROTO_PORT.get(rec["proto"], 102)
-            out.append({"ip": ip, "port": port, "proto": rec["proto"],
+                port = self.IND_PROTO_PORT.get(rec["proto"], 4840 if ch == "ua" else 102)
+            out.append({"ip": ip, "port": port,
+                        "proto": rec["proto"] or ("ua" if ch == "ua" else ""),
                         "params": dict(rec["params"] or {}),
                         "items": [dict(x) for x in (rec["items"] or [])], "on": True})
-        self.ind_devs = out
-        self._ind_refresh_hint()
+        setattr(self, "ind_devs" if ch == "ind" else "ua_devs", out)
+        self._ind_refresh_hint(ch)
         self._save_config()
         # 设备删了 / IP 改了：它的旧行别留在解析结果里
-        rows = getattr(self, "_ind_rows", None)
+        rows = self._plc_g(ch, "rows")
         if rows:
             keys = set("%s:%s" % (dv["ip"], dv["port"]) for dv in out)
             keep = {k: v for k, v in rows.items() if k in keys}
             if len(keep) != len(rows):
-                self._ind_rows = keep
+                self._plc_s(ch, "rows", keep)
                 try:
-                    m_names, m_units, m_titles, m_vals = self._ind_rows_merged()
-                    self._set_chan_items("ind", m_names, m_units, m_titles)
+                    m_names, m_units, m_titles, m_vals = self._ind_rows_merged(ch)
+                    self._set_chan_items(ch, m_names, m_units, m_titles)
                     if m_names:
-                        self._apply_values("ind", m_vals)
+                        self._apply_values(ch, m_vals)
                 except Exception:
                     pass
         # 轮询中转的时候改了配置（换协议 / 改参数 / 改地址表）：不用手动停，立刻按新配置重连
         try:
-            self._ind_resync()
+            self._ind_resync(ch)
         except Exception:
             pass
 
-    def _ind_del(self, i):
+    def _ind_del(self, i, ch="ind"):
         """（兼容老调用）删第 i 台设备"""
-        rows = getattr(self, "_indcfg_rows", None) or []
+        card = self._plc_card(ch)
+        rows = card.get("rows") or []
         if 0 <= i < len(rows):
             rows[i]["frame"].destroy()
             rows.pop(i)
             try:
-                self._indcfg_sync()
+                (card.get("sync") or (lambda: None))()
             except Exception:
                 pass
-            self._ind_commit()
+            self._ind_commit(ch)
 
-    def _ind_setup_win(self, rec):
-        """一台设备的「工业协议设置」窗：选协议（一行一种）+ 连接参数 + 地址表，样式同 UDP 的 IP 设置窗"""
-        dev = {"ip": rec["ip"].get().strip(), "proto": rec["proto"] or "s7",
+    def _ua_browse_win(self, parent, dev, par, var):
+        """OPC UA 浏览节点：连上去把服务端地址空间列成树，选中一个就把 NodeId 填回读取项"""
+        import ind_proto as ip
+        dev = dev or {}
+        par = par or {}
+        host = str(dev.get("ip") or "").strip() or "127.0.0.1"
+        try:
+            port = int(float(dev.get("port") or 4840))
+        except Exception:
+            port = 4840
+        url = par.get("url") or "opc.tcp://%s:%d" % (host, port)
+        user = par.get("user") or ""
+        pwd = par.get("pwd") or ""
+
+        w = tk.Toplevel(self.root)
+        w.withdraw()            # 先藏：_style_toplevel 里要刷一次，露着会在默认位置闪个空白小窗
+        self._style_toplevel(w)
+        w.title("OPC UA 浏览节点")
+        w.configure(bg=BG)
+        w.transient(parent)
+
+        st = tk.Label(w, text="正在连接 %s …" % url, bg=BG, fg=SUBTEXT, font=TINY,
+                      anchor="w", justify="left", wraplength=640)
+        st.pack(fill="x", padx=14, pady=(12, 6))
+
+        # 底栏先钉住底部，窗口再矮也不会把「取消 / 确定」挤掉
+        bar = tk.Frame(w, bg=BG)
+        bar.pack(side="bottom", fill="x", padx=12, pady=(6, 12))
+
+        box = tk.Frame(w, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
+        box.pack(fill="both", expand=True, padx=12, pady=(0, 4))
+        tv = ttk.Treeview(box, columns=("nid",), show="tree headings", height=14)
+        tv.heading("#0", text="名称")
+        tv.heading("nid", text="NodeId")
+        tv.column("#0", width=290, anchor="w")
+        tv.column("nid", width=330, anchor="w")
+        sb = ttk.Scrollbar(box, orient="vertical", command=tv.yview)
+        tv.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        tv.pack(side="left", fill="both", expand=True)
+
+        alive = {"v": True}
+        iid_of = {}
+
+        def add_row(path, name, nid):
+            # path 是父节点路径（顶层为空元组），自己的路径 = 父路径 + 名字
+            pid = iid_of.get(tuple(path), "")
+            iid = "n%d" % len(iid_of)
+            try:
+                tv.insert(pid, "end", iid=iid, text=name, values=(nid,))
+            except Exception:
+                return
+            iid_of[tuple(path) + (name,)] = iid
+
+        def close():
+            alive["v"] = False
+            try:
+                w.destroy()
+            except Exception:
+                pass
+
+        def take(_e=None):
+            sel = tv.selection()
+            if not sel:
+                return
+            vals = tv.item(sel[0], "values")
+            if vals:
+                var.set(str(vals[0]))
+                close()
+
+        ttk.Button(bar, text="取消", width=8, command=close).pack(side="right", padx=(6, 0))
+        ttk.Button(bar, text="确定（用选中的）", width=16,
+                   command=take).pack(side="right")
+        _ui_text(bar, "双击一行也能直接填。节点多时最多列 2500 个。", font=TINY).pack(side="left")
+
+        tv.bind("<Double-1>", take)
+        tv.bind("<Return>", take)
+
+        q = queue.Queue()
+
+        def work():
+            cli = None
+            try:
+                Client = ip._ua_client()
+                cli = Client(url, timeout=5.0)
+                if user:
+                    try:
+                        cli.set_user(user)
+                        cli.set_password(pwd)
+                    except Exception:
+                        pass
+                cli.connect()
+                q.put(("status", "已连上，正在列节点…"))
+                n = [0]
+
+                def walk(node, path, depth):
+                    if n[0] >= 2500 or depth > 5:
+                        return
+                    try:
+                        kids = node.get_children()
+                    except Exception:
+                        return
+                    for ch in kids:
+                        if n[0] >= 2500:
+                            return
+                        try:
+                            bn = ch.read_browse_name()
+                            nid = ch.nodeid.to_string()
+                        except Exception:
+                            continue
+                        nm = str(getattr(bn, "Name", "") or "")
+                        if depth == 0 and nm in ("Server", "Aliases"):
+                            continue            # 标准服务器那两棵大树没必要列（几百个诊断节点）
+                        q.put(("row", (tuple(path), nm, nid)))
+                        n[0] += 1
+                        walk(ch, path + [nm], depth + 1)
+
+                walk(cli.nodes.objects, [], 0)
+                q.put(("done", n[0]))
+            except Exception as e:
+                q.put(("error", self._ind_err_text(e)))
+            finally:
+                try:
+                    if cli is not None:
+                        cli.disconnect()
+                except Exception:
+                    pass
+
+        def pump():
+            if not alive["v"] or not w.winfo_exists():
+                return
+            try:
+                while True:
+                    kind, payload = q.get_nowait()
+                    if kind == "row":
+                        add_row(payload[0], payload[1], payload[2])
+                    elif kind == "status":
+                        st.configure(text=str(payload), fg=SUBTEXT)
+                    elif kind == "done":
+                        st.configure(text="%s · 共 %d 个节点：点一行再按「确定」，或双击直接填"
+                                      % (url, payload), fg=SUBTEXT)
+                    elif kind == "error":
+                        st.configure(text="连不上 %s：%s" % (url, payload), fg=WARN)
+            except queue.Empty:
+                pass
+            w.after(80, pump)
+
+        threading.Thread(target=work, daemon=True).start()
+        w.after(80, pump)
+
+        sw, sh = w.winfo_screenwidth(), w.winfo_screenheight()
+        w.geometry("%dx%d" % (min(700, sw - 80), min(560, sh - 120)))
+        w.deiconify()
+        w.after(60, lambda: w.focus_force())
+
+    def _ind_setup_win(self, rec, ch="ind"):
+        """一台设备的「PLC协议 / OPC UA 设置」窗：协议 + 连接参数 + 读取表，样式同 UDP 的 IP 设置窗
+
+        ch="ind"：上面的协议表任选一种；ch="ua"：这一页固定 OPC UA，不摆协议表。
+        """
+        ua = ch == "ua"
+        dev = {"ip": rec["ip"].get().strip(), "proto": rec["proto"] or ("ua" if ua else "s7"),
                "params": dict(rec["params"] or {}),
                "items": [dict(x) for x in (rec["items"] or [])]}
         try:
@@ -15449,7 +16153,7 @@ class App:
         top = tk.Toplevel(self.root)
         top.withdraw()
         self._style_toplevel(top)
-        top.title("工业协议设置 · %s" % (dev["ip"] or "新设备"))
+        top.title(("OPC UA 设置 · %s" if ua else "PLC协议设置 · %s") % (dev["ip"] or "新设备"))
         top.configure(bg=BG)
         top.transient(self.root)
         top.geometry("720x800")
@@ -15459,31 +16163,40 @@ class App:
         bar.pack(side="bottom", fill="x", padx=12, pady=(4, 10))
 
         tk.Label(top, bg=BG, fg=SUBTEXT, font=SMALL, justify="left", wraplength=660,
-                 text="这台设备用哪一种解析协议（点下面表格里的行选一种），"
-                      "再填它的连接参数与读取表；这些设置只对这台设备生效。"
+                 text=("填服务端的端点 / 账号，再点「添加」逐个加 NodeId；"
+                       "这些设置只对这台服务端生效。" if ua else
+                       "这台设备用哪一种解析协议（点下面表格里的行选一种），"
+                       "再填它的连接参数与读取表；这些设置只对这台设备生效。")
                  ).pack(fill="x", padx=12, pady=(10, 4))
 
-        # ---- 解析协议（一行一种，4 行 + 滚动条）----
+        # ---- 解析协议（一行一种；OPC UA 页固定一种，不摆这个表）----
+        pv = None
         ck = tk.Frame(top, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
         ck.pack(fill="x", padx=12, pady=(0, 8))
-        pv = ttk.Treeview(ck, columns=("on", "name", "tip"), show="headings",
-                          height=4, selectmode="browse")
-        pv.heading("on", text="勾选", anchor="center")
-        pv.heading("name", text="解析协议（点一行选中）", anchor="w")
-        pv.heading("tip", text="默认端口 / 说明", anchor="w")
-        pv.column("on", width=54, anchor="center", stretch=False)
-        pv.column("name", width=210, anchor="w", stretch=False)
-        pv.column("tip", width=330, anchor="w")
-        psv = ttk.Scrollbar(ck, orient="vertical", command=pv.yview)
-        pv.configure(yscrollcommand=psv.set)
-        pv.pack(side="left", fill="x", expand=True, padx=(8, 2), pady=6)
-        psv.pack(side="left", fill="y", pady=6)
-        _ui_text(ck, "以后加协议\n只加一行", font=TINY, justify="left").pack(
-            side="right", padx=(4, 8))
-        for key, name, port, tip in self.IND_PROTOS:
-            pv.insert("", "end", iid=key, values=("☐", name, "%d · %s" % (port, tip)))
+        if not ua:
+            pv = ttk.Treeview(ck, columns=("on", "name", "tip"), show="headings",
+                              height=4, selectmode="browse")
+            pv.heading("on", text="勾选", anchor="center")
+            pv.heading("name", text="解析协议（点一行选中）", anchor="w")
+            pv.heading("tip", text="默认端口 / 说明", anchor="w")
+            pv.column("on", width=54, anchor="center", stretch=False)
+            pv.column("name", width=210, anchor="w", stretch=False)
+            pv.column("tip", width=330, anchor="w")
+            psv = ttk.Scrollbar(ck, orient="vertical", command=pv.yview)
+            pv.configure(yscrollcommand=psv.set)
+            pv.pack(side="left", fill="x", expand=True, padx=(8, 2), pady=6)
+            psv.pack(side="left", fill="y", pady=6)
+            _ui_text(ck, "以后加协议\n只加一行", font=TINY, justify="left").pack(
+                side="right", padx=(4, 8))
+            for key, name, port, tip in self.IND_PROTOS:
+                pv.insert("", "end", iid=key, values=("☐", name, "%d · %s" % (port, tip)))
+        else:
+            _ui_text(ck, "解析协议：OPC UA（这一页固定跑 OPC UA，不用再选）",
+                     fg=ACCENT, font=SMALL).pack(anchor="w", padx=10, pady=8)
 
         def paint_protos():
+            if pv is None:
+                return
             for key, _n, _p, _t in self.IND_PROTOS:
                 pv.item(key, values=("☑" if key == dev["proto"] else "☐",
                                      self.IND_PROTO_NAME.get(key, key),
@@ -15503,7 +16216,8 @@ class App:
         conn_name.pack(fill="x", padx=8, pady=(8, 2))
         conn = tk.Frame(cf, bg=PANEL)
         conn.pack(fill="x", padx=8, pady=(0, 6))
-        _ui_text(cf, "换协议只换下面这块参数，IP / 端口一直保留。",
+        _ui_text(cf, ("端点 / 账号 / IP 端口只对这台服务端生效。" if ua else
+                      "换协议只换下面这块参数，IP / 端口一直保留。"),
                  font=TINY, justify="left",
                  wraplength=660).pack(anchor="w", padx=8, pady=(0, 6))
 
@@ -15541,13 +16255,11 @@ class App:
                                  width=18, font=SMALL).grid(
                         row=r, column=c * 3 + 1, sticky="w", padx=(6, 16), pady=2)
                     continue
-                ttk.Entry(conn, textvariable=var, font=MONO, width=20).grid(
+                ttk.Entry(conn, textvariable=var, font=MONO,
+                           width=(IP_COLS if label == "IP / 主机" else 20)).grid(
                     row=r, column=c * 3 + 1, sticky="w", padx=(6, 16), pady=2)
             if dev["proto"] == "ua":
                 _ui_text(conn, "端点 URL 留空 = opc.tcp://<主机>:4840", font=TINY).grid(
-                    row=(len(rows) + 1) // 2, column=0, columnspan=4, sticky="w", pady=(2, 0))
-            elif dev["proto"] in ("invt", "xinje"):
-                _ui_text(conn, "功能码默认 3，每条读取项里还能单独改", font=TINY).grid(
                     row=(len(rows) + 1) // 2, column=0, columnspan=4, sticky="w", pady=(2, 0))
             conn_name.configure(text="当前协议：%s" % self.IND_PROTO_NAME.get(dev["proto"], "未选"))
 
@@ -15582,6 +16294,10 @@ class App:
             "ua": (("name", "名称", 130, "w"), ("dev", "NodeId", 330, "w"),
                    ("poll", "周期ms", 64, "center")),
         }
+        # 按钮条先占住读取表底部：窗口再矮、高 DPI 再挤，「添加/修改/删除」也不会被表格挤没
+        ibar = tk.Frame(af, bg=PANEL)
+        ibar.pack(side="bottom", fill="x", padx=8, pady=(0, 8))
+        _ui_text(ibar, "双击一行也能改", font=TINY).pack(side="right")
         wrap = tk.Frame(af, bg=PANEL)
         wrap.pack(fill="both", expand=True, padx=8, pady=(0, 4))
         tree = ttk.Treeview(wrap, columns=("name",), show="headings", height=6,
@@ -15591,10 +16307,6 @@ class App:
         vsb.pack(side="right", fill="y")
         tree.pack(side="left", fill="both", expand=True)
         tree.tag_configure("odd", background="#1a2129")
-        ibar = tk.Frame(af, bg=PANEL)
-        ibar.pack(fill="x", padx=8, pady=(0, 8))
-        _ui_text(ibar, "双击一行也能改；改完点最下面「保存」才写进这台设备。",
-                 font=TINY).pack(side="right")
 
         def ibank(proto):
             return items_bank.setdefault(proto, [])
@@ -15658,7 +16370,7 @@ class App:
                 lst.append(item)
                 refresh(len(lst) - 1)
             self._ind_item_win(dev["proto"], top, None, got, par=dev["params"],
-                               auto_name=lambda: "项 %d" % (len(lst) + 1))
+                               auto_name=lambda: "项 %d" % (len(lst) + 1), dev=dev)
 
         def iedit(i=None):
             if i is None:
@@ -15675,7 +16387,7 @@ class App:
                 lst[i] = item
                 refresh(i)
             self._ind_item_win(dev["proto"], top, dict(lst[i]), got, par=dev["params"],
-                               auto_name=lambda: "项 %d" % (i + 1))
+                               auto_name=lambda: "项 %d" % (i + 1), dev=dev)
 
         def idel(i=None):
             if i is None:
@@ -15717,15 +16429,18 @@ class App:
             grp_tip(k)
 
         def on_pv_click(event):
+            if pv is None:
+                return "break"
             k = pv.identify_row(event.y)
             if k:
                 pv.selection_set(k)
                 pick_proto(k)
             return "break"
 
-        pv.bind("<Button-1>", on_pv_click)
-        pv.bind("<space>", lambda e: (pick_proto(pv.focus()), "break")[1])
-        pv.bind("<Return>", lambda e: (pick_proto(pv.focus()), "break")[1])
+        if pv is not None:
+            pv.bind("<Button-1>", on_pv_click)
+            pv.bind("<space>", lambda e: (pick_proto(pv.focus()), "break")[1])
+            pv.bind("<Return>", lambda e: (pick_proto(pv.focus()), "break")[1])
         build_conn()
         grp_tip(dev["proto"])
         refresh()
@@ -15740,8 +16455,8 @@ class App:
             rec["params"] = dict(dev["params"])
             rec["items"] = [dict(x) for x in dev["items"]]
             if rec.get("lab") is not None:
-                rec["lab"].configure(text=self.IND_PROTO_NAME.get(dev["proto"], "未选协议"))
-            self._ind_commit()
+                rec["lab"].configure(text=self._plc_row_label(rec, ch))
+            self._ind_commit(ch)
             top.destroy()
 
         ttk.Button(bar, text="保存", width=8, style="Accent.TButton",
@@ -15768,58 +16483,62 @@ class App:
         return top
 
     # ---------- 轮询 ----------
-    def _ind_start(self):
-        """把勾了的设备都连上：每台一条线程（同一台上按地址表逐条读）"""
-        if not hasattr(self, "ind_th"):
-            self.ind_th = {}
-        devs = self._ind_all()
-        if not any(self._alive(t) for t in self.ind_th.values()):
-            self._ind_rows = {}            # 新开一轮：上一轮各设备的行先清掉，免得串台
+    def _ind_start(self, ch="ind"):
+        """把有读取表的设备都连上：每台一条线程（同一台上按读取表逐条读）"""
+        ths = self._plc_g(ch, "th", {})
+        devs = self._ind_all(ch)
+        if not any(self._alive(t) for t in ths.values()):
+            self._plc_s(ch, "rows", {})    # 新开一轮：上一轮各设备的行先清掉，免得串台
+        flags = self._plc_g(ch, "flags", {})
+        cur = self._plc_g(ch, "cur", {})
         n = 0
         for idx, d in enumerate(devs):
             if not d.get("items"):
                 continue
-            th = self.ind_th.get(idx)
-            if self._alive(th):
+            if self._alive(ths.get(idx)):
                 continue
             stop = threading.Event()
-            self._ind_stop_flags = getattr(self, "_ind_stop_flags", {})
-            self._ind_stop_flags[idx] = stop
-            self._ind_cur = getattr(self, "_ind_cur", {})
+            flags[idx] = stop
             try:
-                self._ind_cur[idx] = json.loads(json.dumps(dict(d), ensure_ascii=False))
+                cur[idx] = json.loads(json.dumps(dict(d), ensure_ascii=False))
             except Exception:
-                self._ind_cur[idx] = dict(d)
-            t = threading.Thread(target=self._ind_loop, args=(dict(d), stop), daemon=True)
-            self.ind_th[idx] = t
+                cur[idx] = dict(d)
+            t = threading.Thread(target=self._ind_loop, args=(dict(d), stop, ch), daemon=True)
+            ths[idx] = t
             t.start()
             n += 1
+        self._plc_s(ch, "th", ths)
+        self._plc_s(ch, "flags", flags)
+        self._plc_s(ch, "cur", cur)
         self._update_run_state()
-        self.stat_left.configure(text="工业协议：%d 台设备在轮询" % n if n
-                                 else "工业协议：还没有配置地址表")
+        name = self._chan_title(ch)
+        self.stat_left.configure(text=("%s：%d 台设备在轮询" % (name, n)) if n
+                                 else ("%s：还没有配置读取表" % name))
 
-    def _ind_stop(self):
-        for idx, th in list(getattr(self, "ind_th", {}).items()):
-            ev = (getattr(self, "_ind_stop_flags", {}) or {}).get(idx)
+    def _ind_stop(self, ch="ind"):
+        ths = self._plc_g(ch, "th", {})
+        flags = self._plc_g(ch, "flags", {})
+        for idx, th in list(ths.items()):
+            ev = flags.get(idx)
             if ev is not None:
                 ev.set()
             if th is not None and hasattr(th, "join"):
                 th.join(timeout=1.0)
-        self.ind_th = {}
-        self._ind_cur = {}
-        self._ind_stop_flags = {}
+        self._plc_s(ch, "th", {})
+        self._plc_s(ch, "cur", {})
+        self._plc_s(ch, "flags", {})
         self._update_run_state()
-        self.stat_left.configure(text="工业协议轮询已停止")
+        self.stat_left.configure(text="%s 轮询已停止" % self._chan_title(ch))
 
-    def _ind_resync(self):
-        """设备配置改了（点「保存」换协议 / 改参数 / 改地址表、删行、改 IP）：
+    def _ind_resync(self, ch="ind"):
+        """设备配置改了（点「保存」换协议 / 改参数 / 改读取表、删行、改 IP）：
         已经在轮询的那几台按新配置立刻重连，不用手动「停止监听」再「开始监听」"""
-        ths = getattr(self, "ind_th", None) or {}
+        ths = self._plc_g(ch, "th", {})
         if not any(self._alive(t) for t in ths.values()):
             return
-        devs = self._ind_all()
-        cur = getattr(self, "_ind_cur", None) or {}
-        flags = getattr(self, "_ind_stop_flags", None) or {}
+        devs = self._ind_all(ch)
+        cur = self._plc_g(ch, "cur", {})
+        flags = self._plc_g(ch, "flags", {})
 
         def _sig(x):
             try:
@@ -15855,31 +16574,57 @@ class App:
                 cur[idx] = json.loads(json.dumps(dict(d), ensure_ascii=False))
             except Exception:
                 cur[idx] = dict(d)
-            t = threading.Thread(target=self._ind_loop, args=(dict(d), stop), daemon=True)
+            t = threading.Thread(target=self._ind_loop, args=(dict(d), stop, ch), daemon=True)
             ths[idx] = t
             t.start()
             changed += 1
-        self.ind_th = ths
-        self._ind_stop_flags = flags
-        self._ind_cur = cur
+        self._plc_s(ch, "th", ths)
+        self._plc_s(ch, "flags", flags)
+        self._plc_s(ch, "cur", cur)
         if changed:
             self._update_run_state()
             n = len([1 for t in ths.values() if self._alive(t)])
-            self.stat_left.configure(text="工业协议：配置已生效，%d 台设备按新配置重新连接" % n)
+            self.stat_left.configure(
+                text="%s：配置已生效，%d 台设备按新配置重新连接" % (self._chan_title(ch), n))
 
     @staticmethod
     def _ind_err_text(e):
-        """工业协议读失败的原因写成人话（等应答超时统一成一句提示）"""
+        """PLC协议读失败的原因写成人话（等应答超时统一成一句提示）"""
         emsg = str(e) or e.__class__.__name__
-        if isinstance(e, socket.timeout) or "timed out" in emsg.lower():
-            return "等应答超时：PLC 没回包（核对 IP/端口、协议参数、PLC 是否在 RUN）"
+        low = emsg.lower()
+        # 打包缺文件（PyInstaller 没带上 cryptography 的 _rust / python3t.dll 之类）：直接说清是缺组件
+        if "dll load failed" in low or "_rust" in low or "no module named" in low:
+            return "OPC UA 组件没加载起来：exe 打包缺文件（%s）" % emsg[:60]
+        # OPC UA / socket 的常见错翻成中文，原话截一小段留在括号里方便对日志
+        hints = (
+            ("connectionrefused", "端口没开或服务没起（核对 IP / 端口）"),
+            ("baduseraccessdenied", "服务端拒绝了这个用户：用户名密码不对，或服务端不允许匿名"),
+            ("badidentitytokeninvalid", "用户名密码不对"),
+            ("badidentitytokenrejected", "服务端不认这个身份，试试填用户名密码"),
+            ("badsecuritychecksfailed", "安全策略不匹配：本软件只支持「无加密 None」端点"),
+            ("badsecuritypolicynotsupported", "服务端不支持无加密策略，请给它开一个 None 端点"),
+            ("badsecuritypolicerejected", "服务端拒了无加密策略，请给它开一个 None 端点"),
+            ("badcertificateinvalid", "证书不对（服务端要求受信任证书）"),
+            ("badnodeidunknown", "NodeId 不存在（名字或命名空间写错了）"),
+            ("badattributeidinvalid", "这个节点没有值可读"),
+            ("badnotreadable", "节点不可读（权限或数据类型不支持）"),
+            ("badconnectionclosed", "对端把连接关了（服务重启 / 会话数超了）"),
+            ("endofstream", "对端把连接关了（服务重启 / 安全策略不符）"),
+            ("badmaxsessions", "会话数已满"),
+            ("badoutofservice", "服务没在运行"),
+        )
+        for k, v in hints:
+            if k in low:
+                return "%s（%s）" % (v, emsg[:60])
+        if isinstance(e, socket.timeout) or "timed out" in low:
+            return "等应答超时：对端没回包（核对 IP/端口、协议参数、PLC 是否在 RUN）"
         return emsg
 
-    def _ind_loop(self, d, stop):
+    def _ind_loop(self, d, stop, ch="ind"):
         """一台设备的轮询线程：连上 → 按地址表逐条读 → TX/RX 进报文流、值进解析结果；
         断线 / 等应答超时 / PLC 重启都会自己重连（每 2 秒试一次，stop 一置位立马退出）"""
         proto = d.get("proto")
-        pname = self.IND_PROTO_NAME.get(proto, "") or self._chan_title("ind")
+        pname = self.IND_PROTO_NAME.get(proto, "") or self._chan_title(ch)
         host, port = d.get("ip"), int(d.get("port") or 0)
         st = {"last": "", "connected": False, "had_err": False, "noted": False}
         while not stop.is_set():
@@ -15900,17 +16645,17 @@ class App:
                     st["last"] = key
                     try:
                         self._ui_q.put((self._stream_add,
-                                        ("ind", self._ms_stamp(),
+                                        (ch, self._ms_stamp(),
                                          "✕ %s：%s（2 秒后自动重连）" % (head, emsg), b"",
                                          True, pname)))
                     except Exception:
                         pass
-                self.q.put(("ind", {"ts": time.time(), "names": [], "units": [], "vals": None,
+                self.q.put((ch, {"ch": ch, "ts": time.time(), "names": [], "units": [], "vals": None,
                                     "ok": False,
                                     "msg": "%s：%s（每 2 秒自动重连一次）" % (head, emsg)}))
                 stop.wait(2.0)
 
-    def _ind_session(self, d, stop, st=None):
+    def _ind_session(self, d, stop, st=None, ch="ind"):
         """一次连接会话：连上 → 按地址表逐条读；stop 置位正常返回，连接级错误抛给 _ind_loop 去重连"""
         import ind_proto as ip
         st = st if st is not None else {}
@@ -15918,7 +16663,7 @@ class App:
         host, port = d.get("ip"), int(d.get("port") or 0)
         par = d.get("params") or {}
         items = d.get("items") or []
-        pname = self.IND_PROTO_NAME.get(proto, "") or self._chan_title("ind")
+        pname = self.IND_PROTO_NAME.get(proto, "") or self._chan_title(ch)
         key = "%s:%s" % (host, port)
         names, units = [], []
         offs = []                       # 每一条在 names / last 里的起始下标（各条点数不一样，不能拿条号当下标）
@@ -15978,7 +16723,7 @@ class App:
             if udp is not None and not st.get("udp_noted"):
                 st["udp_noted"] = True
                 self._ui_q.put((self._stream_add,
-                                ("ind", self._ms_stamp(),
+                                (ch, self._ms_stamp(),
                                  "· %s 走 UDP %s:%d" % (pname, host, int(port or 5000)),
                                  b"", True, pname)))
             due = [time.time() for _ in items]
@@ -15997,11 +16742,26 @@ class App:
                         try:
                             vals = ua.read(nodes)
                         except Exception as eu:
-                            es = str(eu)
-                            if "BadNodeIdUnknown" in es or "BadAttributeIdInvalid" in es:
-                                raise ValueError(es)      # 节点写错：只算这一条失败，不重连
+                            raw = str(eu)
+                            es = self._ind_err_text(eu)
+                            low = raw.lower()
+                            if ("badnodeidunknown" in low or "badattributeidinvalid" in low
+                                    or "badnodenotfound" in low or "badnomatch" in low
+                                    or "does not exist in the server" in low):
+                                raise ValueError("这条读不了：%s" % es)   # 节点写错：只算这一条失败
                             raise ConnectionError(es)     # 会话断了：抛出去整条重连
-                        last[offs[k]] = self._fmt_val(vals[0]) if vals else "—"
+                        cnt = int(it.get("count") or 1)
+                        v = vals[0] if vals else None
+                        if isinstance(v, (list, tuple)):     # 数组节点：点数 >1 就按元素铺开
+                            seq = [self._fmt_val(x) for x in v]
+                            if cnt > 1:
+                                for j in range(min(cnt, len(seq))):
+                                    if offs[k] + j < len(last):
+                                        last[offs[k] + j] = seq[j]
+                            else:
+                                last[offs[k]] = ", ".join(seq) if seq else "—"
+                        else:
+                            last[offs[k]] = self._fmt_val(v)
                     elif proto == "s7":
                         # 每行自带「软元件地址 + 类型」：DB1.DBW0 / DB2.DBD4 / MW0 / M0.0 / I0.0…
                         # 一台设备能同时读 M 区和好几个 DB，类型也各算各的
@@ -16044,9 +16804,7 @@ class App:
                                                int(str(par.get("io") or "03FF"), 16), "4E",
                                                int(float(par.get("serial") or 1)))
                         elif proto == "mc1e":
-                            req = ip.mc1e_read(it.get("dev") or "D", int(float(it.get("addr") or 0)),
-                                               int(it.get("count") or 1),
-                                               0, 0, 0xFF, 0x03FF)
+                            req = b""      # 1E 的帧形态要自适应，帧在下面 _ind_mc1e_round 里出
                         else:
                             # 功能码按这一条自己的来（老配置没有就用连接参数里的），
                             # 起始地址支持 4xxxx / 3xxxx / 1xxxx 写法（自动换成 0 基）
@@ -16056,26 +16814,32 @@ class App:
                                                  self._ind_item_func(it, par))
                         n_it = int(it.get("count") or 1)
                         is_bit = str(it.get("dev") or "D").upper() in ip.MC_BIT_DEV
-                        if udp is not None:
-                            udp.send(req)
-                            try:
-                                resp = udp.recv(4096)
-                            except socket.timeout:
-                                raise ConnectionError(
-                                    "UDP 没回应（%s:%s 的 UDP 端口 / 站号对不对）"
-                                    % (host, int(port or 5000)))
+
+                        def _rx(rq):
+                            if udp is not None:
+                                udp.send(rq)
+                                try:
+                                    rr = udp.recv(4096)
+                                except socket.timeout:
+                                    raise ConnectionError(
+                                        "UDP 没回应（%s:%s 的 UDP 端口 / 站号对不对）"
+                                        % (host, int(port or 5000)))
+                                if not rr:
+                                    raise ConnectionError("设备断开了连接（没收到应答）")
+                                return rr
+                            sock.sendall(rq)
+                            return self._ind_recv_frame(sock, proto, n_it, is_bit)
+
+                        if proto == "mc1e":
+                            req, resp, got = self._ind_mc1e_round(_rx, st, it, n_it, is_bit,
+                                                                  pname)
                         else:
-                            sock.sendall(req)
-                            resp = sock.recv(4096)
-                        if not resp:
-                            raise ConnectionError("设备断开了连接（没收到应答）")
-                        if proto in ("mc3e", "mc4e"):
-                            got = ip.mc_parse(resp, n_it, is_bit)
-                        elif proto == "mc1e":
-                            got = ip.mc1e_parse(resp, n_it, is_bit)
-                        else:
-                            got = ip.mb_tcp_parse(resp, int(it.get("count") or 1),
-                                                  self._ind_item_func(it, par))
+                            resp = _rx(req)
+                            if proto in ("mc3e", "mc4e"):
+                                got = ip.mc_parse(resp, n_it, is_bit)
+                            else:
+                                got = ip.mb_tcp_parse(resp, int(it.get("count") or 1),
+                                                      self._ind_item_func(it, par))
                         for j, v in enumerate(got):
                             if offs[k] + j < len(last):
                                 last[offs[k] + j] = self._fmt_val(v)
@@ -16084,20 +16848,20 @@ class App:
                     if s7_txrx:            # S7 一帧一答（点数大分了帧就每帧各记一条）
                         for _tx, _rx in s7_txrx:
                             self._ui_q.put((self._stream_add,
-                                            ("ind", self._ms_stamp(), "TX %s" % it["name"], _tx,
+                                            (ch, self._ms_stamp(), "TX %s" % it["name"], _tx,
                                              True, pname)))
                             self._ui_q.put((self._stream_add,
-                                            ("ind", self._ms_stamp(), "RX %s" % it["name"], _rx,
+                                            (ch, self._ms_stamp(), "RX %s" % it["name"], _rx,
                                              True, pname)))
                     else:
                         self._ui_q.put((self._stream_add,
-                                        ("ind", self._ms_stamp(), "TX %s" % it["name"], req,
+                                        (ch, self._ms_stamp(), "TX %s" % it["name"], req,
                                          True, pname)))
                         if resp:
                             self._ui_q.put((self._stream_add,
-                                            ("ind", self._ms_stamp(), "RX %s" % it["name"], resp,
+                                            (ch, self._ms_stamp(), "RX %s" % it["name"], resp,
                                              True, pname)))
-                    self.q.put(("ind", {"ts": t0, "names": list(names), "units": list(units),
+                    self.q.put((ch, {"ch": ch, "ts": t0, "names": list(names), "units": list(units),
                                         "vals": list(last), "ok": True, "msg": "",
                                         "proto": proto, "key": key}))
                     if st.get("had_err") and not st.get("noted"):
@@ -16106,14 +16870,14 @@ class App:
                         st["had_err"] = False
                         st["last"] = ""
                         self._ui_q.put((self._stream_add,
-                                        ("ind", self._ms_stamp(),
+                                        (ch, self._ms_stamp(),
                                          "↻ 已重新连接 %s:%s" % (host, port), b"", True, pname)))
                 except Exception as e:
                     if isinstance(e, OSError):
                         # 连接级错误（对方断开 / socket 坏了 / 等应答超时后回包会错位）：记一行就抛出去重连
                         try:
                             self._ui_q.put((self._stream_add,
-                                            ("ind", self._ms_stamp(),
+                                            (ch, self._ms_stamp(),
                                              "✕ %s %s" % (it["name"], self._ind_err_text(e)), req,
                                              True, pname)))
                         except Exception:
@@ -16123,11 +16887,11 @@ class App:
                     # 失败的这一条也进报文流：能看到发出去的字节 + 人话原因，不再是空的
                     try:
                         self._ui_q.put((self._stream_add,
-                                        ("ind", self._ms_stamp(),
+                                        (ch, self._ms_stamp(),
                                          "✕ %s %s" % (it["name"], emsg), req, True, pname)))
                     except Exception:
                         pass
-                    self.q.put(("ind", {"ts": t0, "names": list(names), "units": list(units),
+                    self.q.put((ch, {"ch": ch, "ts": t0, "names": list(names), "units": list(units),
                                         "vals": None, "ok": False,
                                         "msg": "%s %s：%s" % (self.IND_PROTO_NAME.get(proto, proto),
                                                               it.get("name"), emsg)}))
@@ -16152,18 +16916,120 @@ class App:
                     pass
 
     @staticmethod
+    def _ind_frame_len(buf, proto, n_it, is_bit):
+        """这一帧一共应有多少字节
+
+        返回 >0 表示总长度；0 表示头部还没收全、得继续收；None 表示这协议
+        算不出来（只收一次就算）。
+        """
+        b = buf
+        if proto == "mc3e":
+            if len(b) < 9:
+                return 0
+            if b[0] == 0xD0:
+                return 9 + (b[7] | (b[8] << 8))
+        elif proto == "mc4e":
+            if len(b) < 13:
+                return 0
+            if b[0] == 0xD4:
+                return 13 + (b[11] | (b[12] << 8))
+        elif proto == "mc1e":
+            if len(b) < 11:
+                return 0
+            if b[0] == 0xD0:
+                n = ((n_it + 15) // 16) if is_bit else n_it
+                t3 = 9 + (b[7] | (b[8] << 8))
+                if 11 <= t3 <= 13 + 2 * n:         # 3E 风格（带响应长度）
+                    return t3
+                return 11 + 2 * n                  # 1E 原生（没有长度字段）
+        elif proto in ("invt", "xinje"):
+            if len(b) < 6:
+                return 0
+            return 6 + ((b[4] << 8) | b[5])       # MBAP 长度字段是大端
+        return None
+
+    def _ind_recv_frame(self, sock, proto, n_it, is_bit):
+        """收一整帧：TCP 会把一帧拆成几个包，只 recv 一次经常收不全"""
+        buf = sock.recv(4096)
+        if not buf:
+            raise ConnectionError("设备断开了连接（没收到应答）")
+        old = sock.gettimeout()
+        try:
+            for _ in range(8):
+                need = self._ind_frame_len(buf, proto, n_it, is_bit)
+                if need is None:
+                    break
+                if need and len(buf) >= need:
+                    break
+                try:
+                    sock.settimeout(0.2)
+                    more = sock.recv(4096)
+                except socket.timeout:
+                    break
+                except OSError:
+                    break
+                if not more:
+                    break
+                buf += more
+        finally:
+            try:
+                sock.settimeout(old)
+            except Exception:
+                pass
+        return buf
+
+    def _ind_mc1e_round(self, rx, st, it, n_it, is_bit, pname):
+        """三菱 MC 1E 一帧读：帧形态自适应（探到哪种就用哪种，之后缓存）
+
+        1E 各家实现不统一：老 A 系列认「1 字节指令 01 + 首软元件」，有的设备
+        （和仿真器）其实拿 3E 的 0401 在应答。位软元件按「字单位」读回来拆位，
+        比按位读稳（按位读各家回法不一样）。
+        三种都对不上时，直接把最后一条错误抛出去，报文流里能看到原因。
+        """
+        dev = it.get("dev") or "D"
+        import ind_proto as ip
+        addr = int(float(it.get("addr") or 0))
+        n_load = ((n_it + 15) // 16) if is_bit else n_it
+        var = st.get("mc1e_var")
+        cands = [var] if var is not None else []
+        for v in (0, 1, 2):
+            if v not in cands:
+                cands.append(v)
+        req = resp = b""
+        last = None
+        for v in cands:
+            req = ip.mc1e_read(dev, addr, n_load, 0, 0, 0xFF, 0x03FF, v)
+            resp = rx(req)
+            try:
+                got = ip.mc1e_parse(resp, n_load, is_bit)
+            except Exception as e:
+                last = e
+                if v == var:               # 缓存的那套不好使了（对方换设备？）：清掉重新探
+                    st.pop("mc1e_var", None)
+                continue
+            if var != v:
+                st["mc1e_var"] = v
+                self._ui_q.put((self._stream_add,
+                                ("ind", self._ms_stamp(),
+                                 "· 三菱 MC 1E 用「%s」这种帧" % ip.MC1E_LABEL.get(v, v),
+                                 b"", True, pname)))
+            return req, resp, (got[:n_it] if is_bit else got)
+        raise ValueError("%s —— 1E 的三种帧形态都试过了（A 系列 1 字节指令两种 + 3E 风格 0401）；"
+                         "对端不是老 A 系列 PLC 的话，改用 MC 3E / 4E" % last)
+
+    @staticmethod
     def _ms_stamp(t=None):
         """报文流用时间戳：时:分:秒.毫秒（time.strftime 不认 %f，得自己拼）"""
         t = time.time() if t is None else t
         return "%s.%03d" % (time.strftime("%H:%M:%S", time.localtime(t)),
                             int(round((t % 1) * 1000)) % 1000)
 
-    def _ind_rows_merged(self):
-        """各台工业设备最近一次的结果拼成解析结果的一排（每行的协议列写这台设备实际用的协议名）
+    def _ind_rows_merged(self, ch="ind"):
+        """这一路各台设备最近一次的结果拼成解析结果的一排（每行的协议列写实际用的协议名）
         按左栏设备顺序排；还没报过数的设备先不出行"""
-        rows = getattr(self, "_ind_rows", None) or {}
+        rows = self._plc_g(ch, "rows", {})
         order = []
-        for dv in self._ind_all():
+        for dv in self._ind_all(ch):
             kk = "%s:%s" % (dv.get("ip"), dv.get("port"))
             if kk in rows:
                 order.append(kk)
@@ -16181,36 +17047,36 @@ class App:
         return names, units, titles, vals
 
     def _handle_ind_result(self, d):
-        """工业协议的值进解析结果 / 记录：跟 Modbus 那套一个走法；
-        多台设备的行合在一张表里，「协议」列各写自己实际跑的协议（西门子 S7 / 三菱 MC 3E…）"""
+        """PLC协议 / OPC UA 的值进解析结果 / 记录：跟 Modbus 那套一个走法；
+        多台设备的行合在一张表里，「协议」列各写自己实际跑的协议（西门子 S7 / 三菱 MC 3E / OPC UA）"""
+        src = d.get("ch") if d.get("ch") in ("ind", "ua") else "ind"
         if not d.get("ok"):
-            ch = self.chans["ind"]
+            ch = self.chans[src]
             ch["drop"] += 1
             self._last_error = d.get("msg", "")
-            self.stat_left.configure(text="工业协议：%s" % d.get("msg", ""))
+            self.stat_left.configure(text="%s：%s" % (self._chan_title(src), d.get("msg", "")))
             return
         names, units, vals = list(d["names"]), list(d["units"]), list(d["vals"] or [])
         if not names:
             return
         key = str(d.get("key") or "")
-        ttl = self.IND_PROTO_NAME.get(d.get("proto"), "") or self._chan_title("ind")
+        ttl = self.IND_PROTO_NAME.get(d.get("proto"), "") or self._chan_title(src)
         if key:
-            rows = getattr(self, "_ind_rows", None)
-            if rows is None:
-                rows = self._ind_rows = {}
+            rows = self._plc_g(src, "rows", {})
             rows[key] = {"names": names, "units": units, "vals": vals, "ttl": ttl}
-        m_names, m_units, m_titles, m_vals = self._ind_rows_merged()
+            self._plc_s(src, "rows", rows)
+        m_names, m_units, m_titles, m_vals = self._ind_rows_merged(src)
         if not m_names:                       # 没带设备 key 的老调用：照旧只显示这一台
             m_names, m_units, m_titles, m_vals = names, units, [ttl] * len(names), vals
-        ch = self.chans["ind"]
+        ch = self.chans[src]
         ch["frame"] += 1
         self.frame_count += 1
-        self._set_chan_items("ind", m_names, m_units, m_titles)
+        self._set_chan_items(src, m_names, m_units, m_titles)
         wall = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(d["ts"]))
         ch["hist"].append((wall, d["ts"], list(m_vals)))
-        self._rec_write("ind", d["ts"], m_names, m_units, m_vals)
-        self._apply_values("ind", m_vals)
-        self._chan_rx["ind"] = time.monotonic()
+        self._rec_write(src, d["ts"], m_names, m_units, m_vals)
+        self._apply_values(src, m_vals)
+        self._chan_rx[src] = time.monotonic()
 
     # ==================== 主循环 ====================
     def _pump(self):
@@ -16228,7 +17094,7 @@ class App:
                 item = self.q.get_nowait()
                 if item and item[0] in ("mb", "mt"):
                     self._handle_mb_result(item[1], src=item[0])
-                elif item and item[0] == "ind":
+                elif item and item[0] in ("ind", "ua"):
                     self._handle_ind_result(item[1])
                 elif item and item[0] == "wr":
                     self._handle_write_result(item[1])
@@ -17136,7 +18002,7 @@ class App:
         tk.Entry(row, textvariable=v_to, width=20, font=("Consolas", 9)).pack(side="left", padx=(4, 0))
 
         quick = tk.Frame(wrap, bg=BG)
-        quick.pack(fill="x", pady=(2, 8))
+        quick.pack(fill="x", pady=(2, 5))
 
         def set_span(sec):
             end = last_ts
@@ -17423,7 +18289,7 @@ class App:
                  font=("Consolas", 9)).pack(side="left", padx=(4, 0))
 
         quick = tk.Frame(wrap, bg=BG)
-        quick.pack(fill="x", pady=(2, 8))
+        quick.pack(fill="x", pady=(2, 5))
 
         def set_span(sec):
             end = last_ts
@@ -17932,18 +18798,39 @@ class App:
         self._dash_sel = 0 if self.dash_items else -1
         self.parse_cols = {str(k): int(v) for k, v in (cfg.get("parse_cols") or {}).items()
                            if str(k) in ("proto", "idx", "name", "unit", "value")}
-        # 工业协议设备表（按 IP 配置）：老配置没有就是空表
-        self.ind_devs = []
+        # PLC协议 / OPC UA 设备表（按 IP 配置）：老配置没有就是空表
+        self.ind_devs, self.ua_devs = [], []
+
+        def _dev_of(d, dproto="s7"):
+            return {"ip": str(d.get("ip")).strip(),
+                    "port": int(float(d.get("port") or 0)),
+                    "proto": str(d.get("proto") or dproto),
+                    "params": dict(d.get("params") or {}),
+                    "items": [dict(it) for it in (d.get("items") or []) if isinstance(it, dict)],
+                    "on": True}
+
         for d in (cfg.get("ind_devs") or []):
             if not isinstance(d, dict) or not str(d.get("ip") or "").strip():
                 continue
-            self.ind_devs.append({
-                "ip": str(d.get("ip")).strip(),
-                "port": int(float(d.get("port") or 0)),
-                "proto": str(d.get("proto") or "s7"),
-                "params": dict(d.get("params") or {}),
-                "items": [dict(it) for it in (d.get("items") or []) if isinstance(it, dict)],
-                "on": True})
+            if str(d.get("proto") or "") in ("invt", "xinje"):
+                continue        # 汇川 / 信捷两个协议已下掉，老配置里的这两类设备不再加载
+            # OPC UA 以前混在 PLC 页里，现在归到第 ⑧ 页：老设备自动搬过去，地址表不用重填
+            if str(d.get("proto") or "") == "ua":
+                dev = _dev_of(d, "ua")
+                dev["proto"] = "ua"
+                if not dev["port"]:
+                    dev["port"] = 4840
+                self.ua_devs.append(dev)
+            else:
+                self.ind_devs.append(_dev_of(d))
+        for d in (cfg.get("ua_devs") or []):
+            if not isinstance(d, dict) or not str(d.get("ip") or "").strip():
+                continue
+            dev = _dev_of(d, "ua")
+            dev["proto"] = "ua"
+            if not dev["port"]:
+                dev["port"] = 4840
+            self.ua_devs.append(dev)
         # 数据项显示名（左双击改过的名字）：{通道: {原名: 显示名}}
         self.name_alias = {}
         for s, m in (cfg.get("name_alias") or {}).items():
@@ -18077,6 +18964,7 @@ class App:
             "serial_ports": [dict(it) for it in getattr(self, "serial_ports", [])],
             "ip_modes": [dict(it) for it in getattr(self, "ip_modes", [])],
             "ind_devs": [dict(it) for it in getattr(self, "ind_devs", []) or []],
+            "ua_devs": [dict(it) for it in getattr(self, "ua_devs", []) or []],
         "dash": [dict(x) for x in getattr(self, "dash_items", []) if isinstance(x, dict)],
             "sec_fold": {str(k): bool(v) for k, v in getattr(self, "sec_fold", {}).items()},
             "sec_order": {str(k): list(v) for k, v in getattr(self, "sec_order", {}).items()},

@@ -2098,7 +2098,7 @@ def t56():
     assert {r[2]: r for r in rows}["温度"][3] == "K"
     uh_app._set_chan_items("mt", ["温度"], ["℃"])
 
-    # 每路各一条状态胶囊（工业协议页也算一路，第 7 条）
+    # 每路各一条状态胶囊（PLC协议页也算一路，第 7 条）
     st = [uh_app.pane_state[k].cget("text") for k in uh.CHAN_KEYS]
     assert len(st) == len(uh.CHAN_KEYS), st
     assert all(("监听中" in s) or ("轮询中" in s) or ("已连接" in s)
@@ -3471,7 +3471,7 @@ def t76():
     geo = app.root.geometry()
     _tab("报文流")
     # 胶囊现在和工具栏同一行（右边是 HEX/ASCII + 暂停接收 + 弹出悬浮窗 + 清空），
-    # 所以按软件自己的最小宽度 1280 来试：这一档应折成 2~4 行（第 7 颗是工业协议）且不被挤掉
+    # 所以按软件自己的最小宽度 1280 来试：这一档应折成 2~4 行（第 7 颗是PLC协议）且不被挤掉
     app.root.geometry("1280x780")
     pump(0.6)
     views = [v for v in app._chip_views if v["strip"].winfo_exists()]
@@ -3773,18 +3773,18 @@ def t82():
     assert views, "没找到胶囊"
     v = views[0]
     first, last = v["list"][0], v["list"][-1]
-    assert first._src == "udp" and last._src == "ind", [c._src for c in v["list"]]
+    assert first._src == "udp" and last._src == uh.CHAN_KEYS[-1], [c._src for c in v["list"]]
     ax, ay = last.winfo_rootx() + 8, last.winfo_rooty() + 6
     tx, ty = first.winfo_rootx() + 4, first.winfo_rooty() + 6
-    v["press"](_t.SimpleNamespace(x_root=ax, y_root=ay), "ind")
-    v["motion"](_t.SimpleNamespace(x_root=tx, y_root=ty), "ind")
-    v["release"](_t.SimpleNamespace(x_root=tx, y_root=ty), "ind")
+    v["press"](_t.SimpleNamespace(x_root=ax, y_root=ay), uh.CHAN_KEYS[-1])
+    v["motion"](_t.SimpleNamespace(x_root=tx, y_root=ty), uh.CHAN_KEYS[-1])
+    v["release"](_t.SimpleNamespace(x_root=tx, y_root=ty), uh.CHAN_KEYS[-1])
     pump(0.2)
     order = [c._src for c in v["list"]]
-    assert order[0] == "ind", order
-    assert app.chip_order[0] == "ind", app.chip_order
+    assert order[0] == uh.CHAN_KEYS[-1], order
+    assert app.chip_order[0] == uh.CHAN_KEYS[-1], app.chip_order
     cfg = json.load(open(app._config_path(), encoding="utf-8"))
-    assert (cfg.get("chip_order") or [])[:1] == ["ind"], cfg.get("chip_order")
+    assert (cfg.get("chip_order") or [])[:1] == [uh.CHAN_KEYS[-1]], cfg.get("chip_order")
     assert app.comm == "udp", "拖动不该顺带切页：%s" % app.comm
     # 不拖、只点一下：还是切页
     v["press"](_t.SimpleNamespace(x_root=tx, y_root=ty), "mb")
@@ -3795,7 +3795,7 @@ def t82():
     _chips_live_restore(app, real_live)
     app._set_comm(back)
     pump(0.2)
-    return "工业协议胶囊拖到队首：chip_order=%s，拖动不切页、单击照旧切页" % ",".join(cfg.get("chip_order") or [])
+    return "PLC协议胶囊拖到队首：chip_order=%s，拖动不切页、单击照旧切页" % ",".join(cfg.get("chip_order") or [])
 
 
 @case(83, "「协议配置」卡片只在有 IP 的页出现：CAN / Modbus 页收起，切回 UDP 原位回来")
@@ -3991,20 +3991,20 @@ def t84():
     return "悬浮窗选 CAN 只看 CAN 报文；主界面留在 UDP 页不动；关窗把胶囊从状态表里摘干净"
 
 
-@case(85, "工具箱：右下角按钮弹出、Ping 回环写摘要+明细、扫同网段能出结果")
+@case(85, "网络工具：右下角按钮弹出、Ping 回环写摘要+明细、扫同网段能出结果")
 def t85():
-    # 右下角状态栏里的「工具箱」按钮存在，且在最右侧（在统计标签之后）
+    # 右下角状态栏里的「网络工具」按钮存在，且在最右侧（在统计标签之后）
     btn = getattr(app, "tool_btn", None)
-    assert btn is not None and btn.winfo_exists(), "没有工具箱按钮"
+    assert btn is not None and btn.winfo_exists(), "没有网络工具按钮"
     assert btn.winfo_x() > app.stat_right.winfo_x(), (
-        "工具箱按钮不在统计标签右侧：%d vs %d" % (btn.winfo_x(),
+        "网络工具按钮不在统计标签右侧：%d vs %d" % (btn.winfo_x(),
                                                 app.stat_right.winfo_x()))
-    assert "工具箱" in btn.cget("text")
+    assert "网络工具" in btn.cget("text")
 
     # 点一下弹出悬浮窗；再点一次不重复开
     win = app._open_toolbox()
     pump(0.3)
-    assert win.winfo_exists() and win.title() == "工具箱"
+    assert win.winfo_exists() and win.title() == "网络工具"
     assert app.tool_float is not None
     assert app.tool_float["win"] is win
     again = app._open_toolbox()
@@ -5430,6 +5430,206 @@ def t111():
         pump(0.25)
         app._set_comm(back)
     return "UDP 监听时出现一颗、停止后收起；没启动的 CAN 始终不出现"
+
+
+@case(112, "进制转换：按钮排在网络工具左边、进制互转 / 十六进制↔浮点 / 进制↔ASCII 都是原地互转、四种进制都对")
+def t112():
+    app._set_comm("udp")
+    pump(0.3)
+    btn = getattr(app, "conv_btn", None)
+    assert btn is not None and btn.winfo_exists(), "状态栏没有进制转换按钮"
+    assert "进制转换" in btn.cget("text")
+    assert btn.winfo_x() > app.stat_right.winfo_x(), "不在统计标签右侧"
+    assert app.tool_btn.winfo_x() > btn.winfo_x(), "没排在「网络工具」左边"
+
+    win = app._open_conv()
+    pump(0.4)
+    assert win.winfo_exists() and win.title() == "进制转换"
+    assert app._open_conv() is win, "重复点开了新窗口"
+    f = app.conv_float
+
+    def walk(w, cls):
+        out = []
+        for ch in w.winfo_children():
+            try:
+                if ch.winfo_class() == cls:
+                    out.append(ch)
+            except Exception:
+                pass
+            out += walk(ch, cls)
+        return out
+
+    def press(text):
+        for b in walk(win, "TButton"):
+            if str(b.cget("text")) == text:
+                b.invoke()
+                return
+        raise AssertionError("窗里没有按钮「%s」" % text)
+
+    # 进制互转：十进制 255
+    assert f["outs"]["dec"].get() == "255", f["outs"]["dec"].get()
+    assert f["outs"]["hex"].get() == "FF", f["outs"]["hex"].get()
+    assert f["outs"]["bin"].get() == "11111111", f["outs"]["bin"].get()
+    assert f["outs"]["oct"].get() == "377", f["outs"]["oct"].get()
+
+    # 十进制框里填 7B → 只提示（红字），结果清空；切十六进制就算出 123
+    src = walk(win, "TEntry")[0]
+    src.focus_force()
+    f["src"].set("7B")
+    src.event_generate("<KeyRelease>", when="now")
+    pump(0.15)
+    assert f["outs"]["dec"].get() == "", "十进制里填 7B 该提示并清空"
+    f["base"].set("十六进制")
+    cbs = walk(win, "TCombobox")
+    cbs[0].event_generate("<<ComboboxSelected>>")
+    pump(0.2)
+    assert f["outs"]["dec"].get() == "123", f["outs"]["dec"].get()
+    # 负数和 0x 前缀
+    f["src"].set("-0x10")
+    src.event_generate("<KeyRelease>", when="now")
+    pump(0.15)
+    assert f["outs"]["dec"].get() == "-16", f["outs"]["dec"].get()
+    assert f["outs"]["hex"].get() == "-10", f["outs"]["hex"].get()
+
+    # 十六进制 → 浮点数：结果直接写回「浮点数」框，不另开结果行
+    f["prec"].set("单精度")
+    f["hex"].set("41 48 00 00")
+    f["ord"].set("大端")
+    f["flt"].set("")
+    press("转成浮点数")
+    pump(0.15)
+    assert f["flt"].get() == "12.5", f["flt"].get()
+    # 小端同值
+    f["hex"].set("00 00 48 41")
+    f["ord"].set("小端")
+    f["flt"].set("")
+    press("转成浮点数")
+    pump(0.15)
+    assert f["flt"].get() == "12.5", f["flt"].get()
+    # 双精度 8 字节
+    f["hex"].set("40 29 00 00 00 00 00 00")
+    f["ord"].set("大端")
+    f["prec"].set("双精度")
+    f["flt"].set("")
+    press("转成浮点数")
+    pump(0.15)
+    assert f["flt"].get() == "12.5", f["flt"].get()
+    # 字节数跟精度不符 / 奇数位：只提示，框里原来那句不动
+    f["prec"].set("单精度")
+    f["hex"].set("40 29 00 00 00 00 00 00")
+    f["flt"].set("保持原样")
+    press("转成浮点数")
+    pump(0.15)
+    assert f["flt"].get() == "保持原样", "字节数不对还硬塞了值"
+    f["hex"].set("41 4")
+    press("转成浮点数")
+    pump(0.15)
+    assert f["flt"].get() == "保持原样", "奇数位还硬塞了值"
+
+    # 浮点数 → 十六进制：结果直接写回「十六进制」框
+    f["prec"].set("单精度")
+    f["ord"].set("大端")
+    f["flt"].set("12.5")
+    f["hex"].set("")
+    press("转成十六进制")
+    pump(0.15)
+    assert f["hex"].get() == "41 48 00 00", f["hex"].get()
+    f["ord"].set("小端")
+    f["hex"].set("")
+    press("转成十六进制")
+    pump(0.15)
+    assert f["hex"].get() == "00 00 48 41", f["hex"].get()
+    f["prec"].set("双精度")
+    f["ord"].set("大端")
+    f["hex"].set("")
+    press("转成十六进制")
+    pump(0.15)
+    assert f["hex"].get() == "40 29 00 00 00 00 00 00", f["hex"].get()
+    f["flt"].set("abc")
+    f["hex"].set("保持原样")
+    press("转成十六进制")
+    pump(0.15)
+    assert f["hex"].get() == "保持原样", "填错还改了十六进制框"
+
+    # 进制 → ASCII：结果直接写回「文本」框
+    f["a_base"].set("十六进制")
+    f["a_in"].set("48 65 6C 6C 6F")
+    f["a_txt"].set("")
+    press("转 ASCII")
+    pump(0.15)
+    assert f["a_txt"].get() == "Hello", f["a_txt"].get()
+    # 十进制：一个总数字 / 每字节空格分开都认
+    f["a_base"].set("十进制")
+    f["a_in"].set(str(int("48656C6C6F", 16)))
+    f["a_txt"].set("")
+    press("转 ASCII")
+    pump(0.15)
+    assert f["a_txt"].get() == "Hello", f["a_txt"].get()
+    f["a_in"].set("72 101 108 108 111")
+    f["a_txt"].set("")
+    press("转 ASCII")
+    pump(0.15)
+    assert f["a_txt"].get() == "Hello", f["a_txt"].get()
+    # 二进制 / 八进制也能读回来
+    f["a_base"].set("二进制")
+    f["a_in"].set("01001000 01100101")
+    f["a_txt"].set("")
+    press("转 ASCII")
+    pump(0.15)
+    assert f["a_txt"].get() == "He", f["a_txt"].get()
+    f["a_base"].set("八进制")
+    f["a_in"].set("110 145")
+    f["a_txt"].set("")
+    press("转 ASCII")
+    pump(0.15)
+    assert f["a_txt"].get() == "He", f["a_txt"].get()
+    # 错输入只提示，文本框内容不动
+    f["a_base"].set("十六进制")
+    f["a_in"].set("48 6")
+    f["a_txt"].set("保持原样")
+    press("转 ASCII")
+    pump(0.15)
+    assert f["a_txt"].get() == "保持原样", "奇数位还改了文本框"
+    f["a_base"].set("十进制")
+    f["a_in"].set("72 300")
+    press("转 ASCII")
+    pump(0.15)
+    assert f["a_txt"].get() == "保持原样", "超过 255 还硬塞了字节"
+    # 控制字符写成 [0D] 这样
+    f["a_base"].set("十六进制")
+    f["a_in"].set("41 0D 0A 42")
+    f["a_txt"].set("")
+    press("转 ASCII")
+    pump(0.15)
+    assert f["a_txt"].get() == "A[0D][0A]B", f["a_txt"].get()
+
+    # 文本 → 数值：按上面选的进制写回「数值」框，不只十六进制
+    f["a_txt"].set("Hello")
+    for base, want in (("十六进制", "48 65 6C 6C 6F"),
+                       ("十进制", "72 101 108 108 111"),
+                       ("二进制", "01001000 01100101 01101100 01101100 01101111"),
+                       ("八进制", "110 145 154 154 157")):
+        f["a_base"].set(base)
+        f["a_in"].set("")
+        press("转成进制")
+        pump(0.15)
+        assert f["a_in"].get() == want, (base, f["a_in"].get())
+
+    # 复制按钮把结果塞进剪贴板
+    press("复制")
+    pump(0.15)
+    app.root.clipboard_get()
+
+    # 关窗：再点能重新开
+    app._close_conv()
+    pump(0.25)
+    assert app.conv_float is None, "关窗没清引用"
+    win2 = app._open_conv()
+    pump(0.3)
+    assert win2.winfo_exists() and win2 is not win
+    app._close_conv()
+    pump(0.2)
+    return "按钮位置对；四种进制互转、浮点双向（大小端）、ASCII 双向都对；错输入只提示不清崩"
 
 
 @case(51, "关窗收尾（存盘不抛异常、线程全停）")
