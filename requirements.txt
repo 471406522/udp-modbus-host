@@ -1,0 +1,5 @@
+# 从源码运行需要的第三方库（打包好的 exe 不需要装）
+#   pip install -r requirements.txt
+tkwebui>=1.0        # Web 风格界面主题（MIT，https://github.com/bvb6417/tkwebui）
+Pillow>=10.0        # 仪表自绘 / 勾选框 / 抗锯齿贴图
+pyserial>=3.5       # 真实串口（Modbus RTU、三菱串口、CAN 串口类适配器）
