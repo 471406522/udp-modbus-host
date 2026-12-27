@@ -140,14 +140,24 @@ class DataDef:
                 "refresh_ms": self.refresh_ms, "unit": self.unit}
 
     @staticmethod
+    def _num(v, default, cast=float):
+        """配置里的数字：0 是真值，不能当成空值回落到默认（scale=0 会被 `or 1.0` 悄悄改掉）"""
+        if v is None or v == "":
+            return default
+        try:
+            return cast(v)
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
     def from_dict(d):
         return DataDef(name=str(d.get("name", "")),
-                       offset=int(d.get("offset", 0) or 0),
-                       length=int(d.get("length", 0) or 0),
+                       offset=DataDef._num(d.get("offset", 0), 0, int),
+                       length=DataDef._num(d.get("length", 0), 0, int),
                        kind=str(d.get("kind", "auto")),
-                       scale=float(d.get("scale", 1.0) or 1.0),
-                       bias=float(d.get("bias", 0.0) or 0.0),
-                       refresh_ms=max(0, int(d.get("refresh_ms", 0) or 0)),
+                       scale=DataDef._num(d.get("scale", 1.0), 1.0, float),
+                       bias=DataDef._num(d.get("bias", 0.0), 0.0, float),
+                       refresh_ms=max(0, DataDef._num(d.get("refresh_ms", 0), 0, int)),
                        unit=str(d.get("unit", "") or ""))
 
 
@@ -372,9 +382,13 @@ _NMEA_TABLE = {
     "GLL": [("纬度", "°", "lat"), ("", "", "ns"), ("经度", "°", "lon"),
             ("", "", "ew"), ("UTC 时间", "", "utc"), ("定位状态", "", "st"),
             ("定位模式", "", "t")],
+    # GSA 的 2~13 是 12 个卫星 PRN 槽（空槽跳过），14/15/16 才是 PDOP/HDOP/VDOP
     "GSA": [("定位模式", "", "t"), ("定位类型", "", "t"),
-            ("参与定位卫星", "", "satlist"),
-            ("PDOP", "", "n"), ("HDOP", "", "n"), ("VDOP", "", "n")],
+            ("", "", "skip"), ("", "", "skip"), ("", "", "skip"), ("", "", "skip"),
+            ("", "", "skip"), ("", "", "skip"), ("", "", "skip"), ("", "", "skip"),
+            ("", "", "skip"), ("", "", "skip"), ("", "", "skip"), ("", "", "skip"),
+            ("PDOP", "", "n"), ("HDOP", "", "n"), ("VDOP", "", "n"),
+            ("参与定位卫星", "", "satlist")],
     "GSV": [("语句总数", "", "n"), ("本句序号", "", "n"), ("可视卫星数", "颗", "n")],
     "ZDA": [("UTC 时间", "", "utc"), ("日", "日", "n"), ("月", "月", "n"),
             ("年", "年", "n"), ("", "", "skip"), ("", "", "skip")],
@@ -439,6 +453,81 @@ def _nmea_date(v: str) -> str:
     return "%04d-%02d-%02d" % (year, mon, day)
 
 
+def _nmea_hms(v: str):
+    """hhmmss.ss → (时, 分, 秒带小数)；认不出来返回 None"""
+    s = str(v or "").strip()
+    head, _dot, frac = s.partition(".")
+    if len(head) not in (4, 6) or not head.isdigit():
+        return None
+    try:
+        h, mi = int(head[0:2]), int(head[2:4])
+        sec = float(head[4:6] if len(head) == 6 else "0")
+        if frac and frac.isdigit():
+            sec += float("0." + frac)
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= h <= 23 and 0 <= mi <= 59 and 0 <= sec < 61):
+        return None
+    return (h, mi, sec)
+
+
+def _nmea_dmy(v: str):
+    """ddmmyy / ddmmyyyy → (年, 月, 日)；认不出来返回 None"""
+    s = str(v or "").strip()
+    if not s.isdigit() or len(s) not in (6, 8):
+        return None
+    if len(s) == 6:
+        dd, mm, yy = int(s[0:2]), int(s[2:4]), int(s[4:6])
+        year = 2000 + yy if yy < 80 else 1900 + yy
+    else:
+        dd, mm, year = int(s[0:2]), int(s[2:4]), int(s[4:8])
+    if not (1 <= dd <= 31 and 1 <= mm <= 12 and 1990 <= year <= 2200):
+        return None
+    return (year, mm, dd)
+
+
+def nmea_utc(data: bytes):
+    """从一帧 NMEA 里取 UTC 日期和时间（给「GPS 校时」用，不参与界面数据项）
+
+    返回 ``{"date": (年, 月, 日), "time": (时, 分, 秒[小数])}``，缺的给 None。
+    - RMC：时间 + 日期，定位状态 V（无效）时整条不认
+    - ZDA：时间 + 完整日期（有 ZDA 就以它为准，它自带年份）
+    - GGA / GNS / GLL：只有时间，日期要等 RMC / ZDA
+    一帧里多条语句时，日期取 ZDA > RMC，时间取第一条认得的。
+    """
+    date = None
+    hms = None
+    zda_date = False
+    for _talker, tp, parts in _nmea_sentences(data):
+        def get(i):
+            return parts[i].strip() if i < len(parts) else ""
+
+        if tp == "RMC":
+            if get(1).upper() == "V":        # 定位无效：时间和日期都不可信
+                continue
+            if hms is None:
+                hms = _nmea_hms(get(0))
+            d = _nmea_dmy(get(8))
+            if d and not zda_date:
+                date = d
+        elif tp == "ZDA":
+            if hms is None:
+                hms = _nmea_hms(get(0))
+            try:
+                y, mo, d = int(get(3)), int(get(2)), int(get(1))
+                if 1990 <= y <= 2200 and 1 <= mo <= 12 and 1 <= d <= 31:
+                    date, zda_date = (y, mo, d), True
+            except (TypeError, ValueError):
+                pass
+        elif tp in ("GGA", "GNS"):
+            if hms is None:
+                hms = _nmea_hms(get(0))
+        elif tp == "GLL":
+            if hms is None:
+                hms = _nmea_hms(get(4))
+    return {"date": date, "time": hms}
+
+
 def _nmea_sentences(data: bytes):
     """一帧里可能有好几条语句：按 $ 切开，去掉校验和，返回 [(talker, 类型, [字段...])]"""
     try:
@@ -493,7 +582,8 @@ def parse_nmea(data: bytes) -> List[Tuple[str, str, str]]:
             if kind == "skip":
                 continue
             if kind == "satlist":
-                prns = [p.strip() for p in parts if p.strip()]
+                # 只取 GSA 第 2~13 字段（PRN 槽），别把定位模式 / DOP 混进卫星列表
+                prns = [p.strip() for p in parts[2:14] if p.strip()]
                 if prns:
                     put(name or "参与定位卫星", "", " ".join(prns))
                 continue

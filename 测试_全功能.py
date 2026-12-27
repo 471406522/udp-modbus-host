@@ -18,6 +18,8 @@ import traceback
 import types
 
 ctypes.windll.shcore.SetProcessDpiAwareness(2)
+# 测试按 1× 设计稿跑（布局断言都是设计像素写的），2× 的真实观感用截图验
+os.environ["UH_NO_DPI"] = "1"
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import udp_host as uh          # noqa: E402
@@ -520,8 +522,8 @@ def t19():
 def t20():
     app._cache_hint_update()
     txt = app.cache_hint.cget("text")
-    assert "每路最多存 20 帧" in txt, txt
-    assert "能存" in txt, txt
+    assert "每路 20 帧" in txt, txt
+    assert "丢最早" in txt, txt
     app.hist_max_var.set("20000")
     app._apply_hist_max(save=False)
     return txt[:36]
@@ -1916,7 +1918,9 @@ def t54():
     # 画完立刻读，别再 pump：别的用例遗留的 after 刷新可能在这期间把假值冲成 —
     app.root.update_idletasks()
     n_items = len(app.dash_canvas.find_all())
-    assert n_items > 60, "仪表没画出来：%d 项" % n_items
+    # 换 tkwebui 风格后，仪表面是 Pillow 贴图：一块表只占「底图 + 几段文字」几个 item，
+    # 不再是老画法的一堆线条圆环，所以这里只卡「画出来了」，具体内容看下面的文字断言
+    assert n_items >= 8, "仪表没画出来：%d 项" % n_items
     texts = [app.dash_canvas.itemcget(i, "text") for i in app.dash_canvas.find_all()
              if app.dash_canvas.type(i) == "text"]
     joined = " | ".join(str(x) for x in texts)
@@ -3140,6 +3144,17 @@ def t70():
     item = {"frame": "01 01 00 00 00 08", "on": True, "poll": "200",
             "names": "", "units": ""}
     try:
+        # 前面用例可能留着还在跑的轮询线程，会往这条通道里写老值：先全停掉再摆数据项
+        for _stop in ("_stop_mb", "_stop_mt", "_stop_tcps", "_stop_tcpc"):
+            try:
+                getattr(app, _stop)()
+            except Exception:
+                pass
+        try:
+            app._sp_close_all()
+        except Exception:
+            pass
+        pump(0.3)
         app._set_comm("mb")                              # 解析结果只列当前页，得站在 RTU 页看
         pump(0.2)
         app.serial_ports = [{"port": "COM_T0", "baud": "9600", "bits": "8",
@@ -3469,52 +3484,53 @@ def t76():
         return None
 
     geo = app.root.geometry()
-    _tab("报文流")
-    # 胶囊现在和工具栏同一行（右边是 HEX/ASCII + 暂停接收 + 弹出悬浮窗 + 清空），
-    # 所以按软件自己的最小宽度 1280 来试：这一档应折成 2~4 行（第 7 颗是PLC协议）且不被挤掉
-    app.root.geometry("1280x780")
-    pump(0.6)
-    views = [v for v in app._chip_views if v["strip"].winfo_exists()]
-    assert views, "报文流页没建出胶囊"
-    v = views[0]
-    par = v["strip"].winfo_width()
-    assert par > 200, "报文流页没显示出来：行宽 %d" % par
-    rows = set()
-    for c in v["list"]:
-        assert c.winfo_ismapped(), "%s 胶囊没显示" % c._src
-        rows.add(int(c.grid_info()["row"]))
-        assert c.winfo_x() >= 0 and c.winfo_x() + c.winfo_width() <= par + 1, (
-            c._src, c.winfo_x(), c.winfo_width(), par)
-    assert rows == set(range(len(rows))) and 2 <= len(rows) <= 4, (
-        "胶囊应连续排成 2~4 行、不被挤掉，实际 %s" % sorted(rows))
+    try:
+        _tab("报文流")
+        # 胶囊现在和工具栏同一行（右边是 HEX/ASCII + 暂停接收 + 弹出悬浮窗 + 清空），
+        # 所以按软件自己的最小宽度 1280 来试：这一档应折成 2~4 行（第 7 颗是PLC协议）且不被挤掉
+        app.root.geometry("1280x780")
+        pump(0.6)
+        views = [v for v in app._chip_views if v["strip"].winfo_exists()]
+        assert views, "报文流页没建出胶囊"
+        v = views[0]
+        par = v["strip"].winfo_width()
+        assert par > 200, "报文流页没显示出来：行宽 %d" % par
+        rows = set()
+        for c in v["list"]:
+            assert c.winfo_ismapped(), "%s 胶囊没显示" % c._src
+            rows.add(int(c.grid_info()["row"]))
+            assert c.winfo_x() >= 0 and c.winfo_x() + c.winfo_width() <= par + 1, (
+                c._src, c.winfo_x(), c.winfo_width(), par)
+        assert rows == set(range(len(rows))) and 2 <= len(rows) <= 4, (
+            "胶囊应连续排成 2~4 行、不被挤掉，实际 %s" % sorted(rows))
 
-    # 胶囊在这一页，解析结果页就不该再有了；那边三颗按钮还在
-    _tab("解析结果")
-    pump(0.5)
-    assert not any(c.winfo_ismapped() for c in v["list"]), "解析结果页不该再有胶囊"
-    from tkinter import ttk as _ttk
-    texts = []
-    stack = [app.notebook]
-    while stack:
-        w = stack.pop()
-        stack.extend(w.winfo_children())
-        if isinstance(w, _ttk.Button) and w.winfo_ismapped():
-            texts.append(str(w.cget("text")))
-    for t in ("复制数值", "从记录文件导出", "弹出悬浮窗"):
-        assert t in texts, (t, texts)
-
-    app.root.geometry(geo)
-    app._resize_to_fit()
-    pump(0.3)
-
-    app.mb_items[:] = keep
-    app.serial_ports = keep_sp
-    app._spcfg_reload()
-    app._spcfg_commit()
-    app._after_mb_items_changed()
-    _chips_live_restore(app, real_live)
-    pump(0.2)
-    return "R+T 报文在 RTU / TCP 两路各摆 4 项；胶囊在报文流页折成 %d 行，解析结果页只剩三颗按钮" % len(rows)
+        # 胶囊在这一页，解析结果页就不该再有了；那边是这五颗（数据转发 / 复制数值 /
+        # 记录导出 / 弹出悬浮窗 / 删无效行），一颗不能少
+        _tab("解析结果")
+        pump(0.5)
+        assert not any(c.winfo_ismapped() for c in v["list"]), "解析结果页不该再有胶囊"
+        from tkinter import ttk as _ttk
+        texts = []
+        stack = [app.notebook]
+        while stack:
+            w = stack.pop()
+            stack.extend(w.winfo_children())
+            if isinstance(w, _ttk.Button) and w.winfo_ismapped():
+                texts.append(str(w.cget("text")))
+        for t in ("复制数值", "记录导出", "弹出悬浮窗", "数据转发", "删无效行"):
+            assert t in texts, (t, texts)
+    finally:
+        app.root.geometry(geo)
+        app._resize_to_fit()
+        pump(0.3)
+        app.mb_items[:] = keep
+        app.serial_ports = keep_sp
+        app._spcfg_reload()
+        app._spcfg_commit()
+        app._after_mb_items_changed()
+        _chips_live_restore(app, real_live)
+        pump(0.2)
+    return "R+T 报文在 RTU / TCP 两路各摆 4 项；胶囊在报文流页折成 %d 行，解析结果页是数据转发那五颗按钮" % len(rows)
 
 
 @case(77, "左栏卡片按住标题上下拖能换位置，顺序记进配置，点一下还是折叠")
@@ -3585,7 +3601,7 @@ def t78():
     assert app.left_w == old + 90, (app.left_w, old)
     assert abs(app.left_canvas.winfo_width() - app.left_w) <= 2, (
         app.left_canvas.winfo_width(), app.left_w)
-    wrap = int(app.ui_hint.cget("wraplength"))
+    wrap = int(app.ipcfg_hint.cget("wraplength"))
     assert abs(wrap - (app.left_w - 2 * uh.PAD - 20)) <= 2, wrap
     app._split_end(_t.SimpleNamespace(x_root=990))
     pump(0.15)

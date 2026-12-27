@@ -3,8 +3,11 @@
 
 跑法：python 测试_PLC协议.py
 """
-import ctypes, io, os, socket, sys, threading, time, tkinter as tk, traceback
+import ctypes
+import os, io, os, socket, sys, threading, time, tkinter as tk, traceback
 ctypes.windll.shcore.SetProcessDpiAwareness(2)
+# 测试按 1× 设计稿跑（布局断言都是设计像素写的），2× 的真实观感用截图验
+os.environ["UH_NO_DPI"] = "1"
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import udp_host as uh

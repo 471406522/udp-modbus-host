@@ -260,6 +260,8 @@ def mc_parse(resp, count=1, is_bit=False):
     if len(b) < 11 or b[0] not in (0xD0, 0xD4):
         raise ValueError("不是 MC 响应（%s）" % hexs(b[:12]))
     if b[0] == 0xD4:                    # 4E：多 4 字节（序列号 + 保留）
+        if len(b) < 15:
+            raise ValueError("MC 4E 响应太短（%d 字节）" % len(b))
         err = b[13] | (b[14] << 8)
         data = b[15:]
     else:
@@ -279,36 +281,59 @@ def mc_parse(resp, count=1, is_bit=False):
     return out
 
 
-def mc1e_read(dev="D", addr=0, count=1, station=0, net=0, pc=0xFF, io=0x03FF, ascii_frame=False):
-    """MC 1E 帧（A 兼容 1E）：二进制 50 00 / ASCII 500000FF03FF00"""
-    code, _is_bit, cmd = _mc_head(dev)
-    if ascii_frame:
-        head = "500000FF03FF00"
-        body = "0401" + "0000" + "%06X" % int(addr) + "%02X" % code + "%04X" % count
-        s = "%s%04X%s" % (head, len(body) // 2, body)
-        return (s + "\r\n").encode("ascii")
-    body = _le16(cmd) + _le16(0x0000) + _le24(int(addr)) + bytes((code,)) + _le16(count)
-    head = bytes((0x50, 0x00)) + bytes((station & 0xFF, net & 0xFF, pc & 0xFF,
-                                        io & 0xFF, (io >> 8) & 0xFF, station & 0xFF))
+MC1E_LABEL = {0: "A 系列 1 字节指令 + 地址在前", 1: "A 系列 1 字节指令 + 代码在前",
+              2: "3E 风格（0401 + 子指令）"}
+
+
+def mc1e_read(dev="D", addr=0, count=1, station=0, net=0, pc=0xFF, io=0x03FF,
+              variant=0, ascii_frame=False, timer=0x0010):
+    """MC 1E 帧（A 兼容 1E）二进制批量读
+
+    1E 不是「3E 少两个字段」：A 系列 1E 的指令只有 1 字节（01=字批量读、
+    00=位批量读），也没有子指令；可有的设备 / 仿真器其实是拿 3E 的 0401
+    在应答，所以这里按 variant 出三种帧，连上时自适应探一次。
+    帧头：副头部(2)｜网络号｜PC号｜目标模块IO(2)｜站号｜请求数据长度(2)
+    位软元件由调用方按「字单位」读（16 点 1 个字），读回来再拆位。
+    """
+    code, _is_bit, _cmd = _mc_head(dev)
+    if variant == 2:                        # 3E 风格
+        body = _le16(timer) + _le16(0x0401) + _le16(0x0000) + _le24(int(addr)) \
+            + bytes((code,)) + _le16(count)
+    else:
+        head_dev = (_le24(int(addr)) + bytes((code,))) if variant == 0 \
+            else (bytes((code,)) + _le24(int(addr)))
+        body = _le16(timer) + bytes((0x01,)) + head_dev + _le16(count)
+    head = bytes((0x50, 0x00, net & 0xFF, pc & 0xFF, io & 0xFF,
+                  (io >> 8) & 0xFF, station & 0xFF))
     return head + _le16(len(body)) + body
 
 
 def mc1e_parse(resp, count=1, is_bit=False):
+    """1E 响应：D0 00｜网络号｜PC号｜IO(2)｜站号｜结束代码(2)｜数据
+
+    1E 本来没有「响应数据长度」，可有的设备（和不少仿真器）直接回 3E 格式：
+    多两字节长度、结束代码后才是数据。这里用「长度字段 == 实际剩余字节」认，
+    两种都吃。is_bit=True 表示按字单位读回来的位软元件，拆成 0/1（低位在前）。
+    """
     b = bytes(resp or b"")
     if len(b) < 9 or b[0] != 0xD0:
         raise ValueError("不是 MC 1E 响应（%s）" % hexs(b[:12]))
-    err = b[8]
+    if len(b) >= 11 and (b[7] | (b[8] << 8)) == len(b) - 9:
+        err = b[9] | (b[10] << 8)
+        data = b[11:]
+    else:
+        err = b[7] | (b[8] << 8)
+        data = b[9:]
     if err:
-        raise ValueError("MC 1E 返回错误 0x%02X" % err)
-    data = b[9:]
+        raise ValueError("MC 1E 返回错误 0x%04X（%s）"
+                         % (err, MC_ERR.get(err, "看 PLC 手册的错误码表")))
+    words = words_le(data, count)
     if not is_bit:
-        return words_le(data, count)
-    if len(data) >= 2 * count:
-        return [1 if (data[2 * i] or data[2 * i + 1]) else 0 for i in range(count)]
+        return words
     out = []
-    for i in range(count):
-        byte = data[i // 2] if i // 2 < len(data) else 0
-        out.append(1 if ((byte >> 4) if i % 2 == 0 else (byte & 0x0F)) else 0)
+    for w in words:
+        for k in range(16):
+            out.append((int(w) >> k) & 1)
     return out
 
 
@@ -358,6 +383,19 @@ def ua_parse_node(s):
     return ns, "s", s
 
 
+def _ua_nodeid(text):
+    """字符串 NodeId → asyncua 的 NodeId 对象
+
+    asyncua 3.x 起 get_node() 只认 NodeId，直接给 "ns=2;s=Tag" 这种字符串会抛
+    「nodeid must be of type NodeId」，以前就是这样一条都读不出、还显示成连接失败。
+    """
+    try:
+        from asyncua import ua as _ua_id
+        return _ua_id.NodeId.from_string(str(text))
+    except Exception:
+        return text
+
+
 class UaSession(object):
     """一条 OPC UA 连接：connect 一次，read 多次。线程内用，不跨线程共享。"""
 
@@ -371,22 +409,22 @@ class UaSession(object):
     def connect(self):
         Client = _ua_client()
         self.cli = Client(self.url, timeout=self.timeout)
-        self.cli.connect()
         if self.user:
+            # 用户名密码必须在 connect 之前给：会话是在 connect 里建的，连上再设没用
             try:
                 self.cli.set_user(self.user)
                 self.cli.set_password(self.pwd)
             except Exception:
                 pass
+        self.cli.connect()
         return self
 
     def read(self, nodes):
-        """nodes: ["ns=2;s=Tag", ...] → [值...]"""
-        vm = self.cli.get_values if False else None
+        """nodes: ["ns=2;s=Tag", ...] → [值...]（数组节点会原样给 list）"""
         out = []
         for n in nodes:
             ns, kind, val = ua_parse_node(n)
-            node = self.cli.get_node("ns=%d;%s=%s" % (ns, kind, val))
+            node = self.cli.get_node(_ua_nodeid("ns=%d;%s=%s" % (ns, kind, val)))
             v = node.read_value()
             if isinstance(v, bool):
                 v = 1 if v else 0

@@ -30,16 +30,223 @@ import subprocess
 import sys
 import threading
 import time
+import ui_theme as skin            # 换肤（浅色/深色）：必须在 tkinter 之前，里面先 import tkwebui
+import tkwebui as ui
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
 
 import udp_parser as up
 
 APP_NAME = "多协议上位机"      # 软件名：窗口标题、顶栏品牌字都用它（标题上不挂版本号）
-APP_VER = "1.3.37"          # 内部版本号：只用于 README / 发布，界面不显示
+APP_VER = "1.4.15"          # 内部版本号：只用于 README / 发布，界面不显示
 # 默认开窗的客户区大小（物理像素）：开窗量出来就是 2484x1700（含标题栏和边框）。
-# 高 DPI 屏上这个进程拿到的坐标是"逻辑像素"，实际除以缩放比再用，见 App._def_size()。
+# 已声明 DPI 感知后 Tk 坐标就是物理像素，直接用，见 App._def_size()。
 TARGET_W, TARGET_H = 2480, 1636
+
+
+# ---------- 高 DPI：声明 DPI 感知 + 按缩放系数铺排界面 ----------
+# 以前这个进程没声明 DPI 感知：Windows 只给它 1280x1000 的画布，画好后整体拉伸
+# 2 倍铺到 3072x1920 的屏上，所以字和表盘的每一根细线都是"放大出来的"，怎么看都糊。
+# 这里改成 DPI 感知（像素 1:1 上屏），再把界面里写死的像素留白统一乘上缩放系数，
+# 视觉大小不变、但每个像素都是真渲染出来的。
+UI_SCALE = 1.0                 # 2.0 = 200% 缩放；1.0 = 老样子
+
+
+def _dpi_enable():
+    """开 DPI 感知并返回缩放系数（200% → 2.0）。设 UH_NO_DPI=1 可关掉回到旧行为。"""
+    global UI_SCALE
+    if os.environ.get("UH_NO_DPI"):
+        UI_SCALE = 1.0
+        return UI_SCALE
+    u32 = ctypes.windll.user32
+    ok = False
+    try:                                   # Win10 1703+：per-monitor v2
+        if hasattr(u32, "SetProcessDpiAwarenessContext"):
+            ok = bool(u32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)))
+    except Exception:
+        ok = False
+    if not ok:
+        try:                               # Win8.1+：system aware
+            ok = bool(ctypes.windll.shcore.SetProcessDpiAwareness(2))
+        except Exception:
+            ok = False
+    if not ok:
+        try:                               # 最老的兜底
+            ok = bool(u32.SetProcessDPIAware())
+        except Exception:
+            ok = False
+    try:
+        dpi = float(u32.GetDpiForSystem())
+    except Exception:
+        dpi = 96.0
+    UI_SCALE = max(1.0, round(dpi / 96.0, 2)) if ok else 1.0
+    return UI_SCALE
+
+
+def _dp(v):
+    """设计稿里的像素值 → 当前屏幕的真实像素值"""
+    try:
+        return int(round(float(v) * UI_SCALE))
+    except Exception:
+        return v
+
+
+def _install_ui_scale():
+    """DPI 感知之后 Tk 坐标 = 物理像素，把布局里写死的像素尺寸/留白按系数放大。
+
+    只动"像素语义"的参数：pack/grid/place 的留白、Canvas/Frame 的宽高、
+    表格列宽与行高、样式里的内边距。字体按点数走，Tk 会自己跟着缩放，不用管。
+    """
+    if UI_SCALE <= 1.01:
+        return
+    PAD = ("padx", "pady", "ipadx", "ipady")
+    PLC = ("x", "y", "width", "height")
+
+    def _scale_kw(kw, keys):
+        for k in keys:
+            v = kw.get(k)
+            if v is None or isinstance(v, str):
+                continue
+            if isinstance(v, (tuple, list)):
+                kw[k] = type(v)(_dp(e) if not isinstance(e, str) else e for e in v)
+            else:
+                kw[k] = _dp(v)
+        return kw
+
+    def _from_lib():
+        """调用方是不是 tkwebui 自己：它内部已按 _tkwebui_scale 算好物理像素，
+        再乘一遍就会变成双倍（下拉弹层的滚动条槽宽就这样从 24 变成 48，
+        把文字挤出去了），所以跳过。"""
+        try:
+            f = sys._getframe(2)
+        except Exception:
+            return False
+        for _ in range(3):
+            if f is None:
+                break
+            if str(f.f_globals.get("__name__", "")).startswith("tkwebui"):
+                return True
+            f = f.f_back
+        return False
+
+    def _wrap(orig, keys):
+        def fn(self, *a, **kw):
+            if _from_lib():
+                return orig(self, *a, **kw)
+            return orig(self, *a, **_scale_kw(kw, keys))
+        fn.__name__ = getattr(orig, "__name__", "fn")
+        return fn
+
+    for nm in ("pack", "pack_configure", "grid", "grid_configure"):
+        o = getattr(tk.Misc, nm, None)
+        if o is not None:
+            setattr(tk.Misc, nm, _wrap(o, PAD))
+    for nm in ("place", "place_configure"):
+        o = getattr(tk.Misc, nm, None)
+        if o is not None:
+            setattr(tk.Misc, nm, _wrap(o, PLC))
+
+    def _wrap_size(cls, keys=("width", "height")):
+        try:
+            oi = cls.__dict__.get("__init__") or cls.__init__
+            if not getattr(oi, "_dp_wrapped", False):
+                def init(self, *a, **kw):
+                    if _from_lib():
+                        return oi(self, *a, **kw)
+                    return oi(self, *a, **_scale_kw(kw, keys))
+                init._dp_wrapped = True
+                cls.__init__ = init
+            for nm in ("configure", "config"):
+                oc = cls.__dict__.get(nm) or getattr(cls, nm, None)
+                if oc is None or getattr(oc, "_dp_wrapped", False):
+                    continue
+                setattr(cls, nm, _wrap(oc, keys))
+        except Exception:
+            pass
+
+    for cls in (tk.Canvas, tk.Frame, tk.LabelFrame, tk.PanedWindow):
+        _wrap_size(cls)
+    if hasattr(tk, "Label"):                 # 标签的折行宽度也是像素
+        _wrap_size(tk.Label, ("wraplength",))
+
+    try:                                     # 表格列宽（本软件自己按设计像素写的）
+        _col = ttk.Treeview.column
+
+        def tv_column(self, column, option=None, **kw):
+            for k in ("width", "minwidth"):
+                if kw.get(k) is not None:
+                    kw[k] = _dp(kw[k])
+            return _col(self, column, option, **kw)
+        ttk.Treeview.column = tv_column
+    except Exception:
+        pass
+    # 注意：**不能**去改 ttk.Style.configure 的 padding / rowheight / borderwidth /
+    # arrowsSIZE。tkwebui 自己已经按 _tkwebui_scale 把这些算成物理像素了，
+    # 再乘一遍会让「Popup.Quiet.TButton」这类弹层按钮的内边距变成 (48,32)，
+    # 宽度不够、文字被挤没，下拉弹层就变成一个空白圆角大框（v1.4.12 的 bug）。
+    # 本软件自己写的样式留白改在调用处用 _dp() 显式换算。
+
+
+_dpi_enable()
+_install_ui_scale()
+
+
+# ---------- GPS 校时：把 NMEA 里的 UTC 日期/时间写进系统时间 ----------
+def _set_system_time(local_dt):
+    """把本机时间改成 local_dt（datetime，本地时间）。返回 (成功?, Win32 错误码)
+
+    要 SE_SYSTEMTIME_NAME 权限：软件以管理员身份运行时才行；普通权限下
+    SetLocalTime 会返回 ERROR_PRIVILEGE_NOT_HELD(1314 / 1300)，这里原样带回去。
+    """
+    try:
+        from ctypes import wintypes
+
+        class SYSTEMTIME(ctypes.Structure):
+            _fields_ = [("wYear", wintypes.WORD), ("wMonth", wintypes.WORD),
+                        ("wDayOfWeek", wintypes.WORD), ("wDay", wintypes.WORD),
+                        ("wHour", wintypes.WORD), ("wMinute", wintypes.WORD),
+                        ("wSecond", wintypes.WORD), ("wMilliseconds", wintypes.WORD)]
+
+        class LUID(ctypes.Structure):
+            _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+        class LUID_AND_ATTR(ctypes.Structure):
+            _fields_ = [("Luid", LUID), ("Attributes", wintypes.DWORD)]
+
+        class TOKEN_PRIVILEGES(ctypes.Structure):
+            _fields_ = [("PrivilegeCount", wintypes.DWORD),
+                        ("Privileges", LUID_AND_ATTR * 1)]
+
+        k32 = ctypes.windll.kernel32
+        adv = ctypes.windll.advapi32
+        htok = wintypes.HANDLE()
+        if not adv.OpenProcessToken(k32.GetCurrentProcess(), 0x0020 | 0x0008,
+                                    ctypes.byref(htok)):
+            return False, k32.GetLastError()
+        try:
+            luid = LUID()
+            if not adv.LookupPrivilegeValueW(
+                    None, "SeSystemtimePrivilege", ctypes.byref(luid)):
+                return False, k32.GetLastError()
+            tp = TOKEN_PRIVILEGES()
+            tp.PrivilegeCount = 1
+            tp.Privileges[0].Luid = luid
+            tp.Privileges[0].Attributes = 0x0002       # SE_PRIVILEGE_ENABLED
+            adv.AdjustTokenPrivileges(htok, False, ctypes.byref(tp), 0, None, None)
+            if k32.GetLastError() == 1300:             # ERROR_NOT_ALL_ASSIGNED
+                return False, 1314
+            # SYSTEMTIME.wDayOfWeek：0 = 周日，而 weekday() 0 = 周一，所以要 (wd+1)%7
+            st = SYSTEMTIME(local_dt.year, local_dt.month,
+                            (local_dt.weekday() + 1) % 7,
+                            local_dt.day, local_dt.hour, local_dt.minute,
+                            local_dt.second, local_dt.microsecond // 1000)
+            if not k32.SetLocalTimeW(ctypes.byref(st)):
+                return False, k32.GetLastError()
+            return True, 0
+        finally:
+            k32.CloseHandle(htok)
+    except Exception:
+        return False, -1
 
 try:                                    # CAN 后端（虚拟回环 / SLCAN / 各家 USB-CAN DLL）
     import can_bus as cb
@@ -60,18 +267,27 @@ except Exception:
     winsound = None
 
 
-# ---------- 配色 / 字体（与罗盘上位机保持一致） ----------
-BG = "#0f1318"
-PANEL = "#161b22"
-PANEL2 = "#1c232c"
-BORDER = "#2a3542"
-TEXT = "#dbe4ee"
-SUBTEXT = "#8494a6"
-ACCENT = "#31c48d"
-ACCENT2 = "#2f81f7"
-WARN = "#f0a04b"
-ERR = "#f4696b"
-SPLIT_HL = "#3f6b60"       # 分隔条滑过时的颜色：比 ACCENT 暗一档，不刺眼
+# ---------- 配色 / 字体（浅色 / 深色两套，开窗时按 config\界面主题.json 选一套） ----------
+THEME_FILE = skin.theme_path("config", "界面主题.json")
+THEME_MODE = skin.load_mode(THEME_FILE, "light")      # light / dark，顶栏可切
+PAL = skin.palette(THEME_MODE)
+
+BG = PAL["bg"]
+PANEL = PAL["panel"]
+PANEL2 = PAL["panel2"]
+BORDER = PAL["border"]
+TEXT = PAL["fg"]
+SUBTEXT = PAL["muted"]
+ACCENT = PAL["ok"]
+ACCENT2 = PAL["blue"]
+WARN = PAL["warn"]
+ERR = PAL["err"]
+ZEBRA = PAL["zebra"]          # 表格斑马行
+SEL = PAL["row_sel"]          # 表格选中行
+SPLIT_HL = PAL["border"]      # 分隔条滑过时的颜色
+DASH_CARD = PAL.get("card") or PANEL2      # 仪表卡片底（比画布亮一档的白卡）
+DASH_TRACK = PAL.get("track") or BORDER    # 表盘/圆环的底轨
+DASH_ACC = PAL.get("accent") or ACCENT2    # 仪表主色：跟按钮同一种 Web 蓝
 
 UI_FONT = ("Microsoft YaHei UI", 10)
 SMALL = ("Microsoft YaHei UI", 9)
@@ -164,8 +380,11 @@ RAW_MODE_OF = {"udp": "UDP", "tcpc": "TCPC", "tcps": "TCPS", "can": "CAN"}
 
 # 仪表板：一块仪表能画成什么样
 DASH_KINDS = (("dial", "指针表盘"), ("ring", "圆环表"), ("thermo", "液位柱"),
+              ("liquid", "波浪液位表"), ("minimal", "极简环形表"), ("skin", "贴图工业表盘"),
               ("attitude", "姿态模型"), ("num", "数值卡片"), ("lamp", "指示灯"),
               ("btn", "按钮"), ("card", "读写卡片"))
+# 贴图工业表盘的开源皮肤（底图随 exe 打包在 仪表皮肤/ 目录）
+DASH_SKINS = (("hmi", "开源HMI圆弧表盘"), ("industrial", "开源工业刻度表盘"))
 # 老配置里可能还留着已下线的仪表类型，读配置时直接丢掉
 DASH_RETIRED = ("bar", "pie")
 DASH_KIND_NAME = dict(DASH_KINDS)
@@ -178,7 +397,8 @@ DASH_BTN_MODES = (("single", "点一次写"),
                   ("pulse", "复位（按下 1、抬起 0）"))
 DASH_LAMP_COLORS = (("绿", "#31c48d"), ("红", "#f4564a"), ("黄", "#e3a008"), ("蓝", "#2f81f7"))
 DASH_LAMP_COLOR = dict(DASH_LAMP_COLORS)
-DASH_W, DASH_H, DASH_GAP = 240, 264, 10
+DASH_W, DASH_H, DASH_GAP = _dp(240), _dp(264), _dp(10)
+DASH_MAX_W = _dp(360)          # 卡片最大宽度：宽屏按可用宽度伸展、居中，别在右边留大片空白
 DASH_AIR_Q = (("high", "高清（3× 抗锯齿）"), ("std", "标准（2× 抗锯齿）"),
               ("fast", "快速（无抗锯齿）"))
 DASH_AIR_SS = {"high": 3, "std": 2, "fast": 0}    # 超采样倍数，0 = 直接逐面画
@@ -198,6 +418,17 @@ def _lerp_rgb(a, b, t):
 def _rgb_hex(rgb):
     return "#%02x%02x%02x" % (min(255, max(0, rgb[0])), min(255, max(0, rgb[1])),
                               min(255, max(0, rgb[2])))
+
+
+def _hex_rgb(h):
+    """'#rrggbb' / '#rgb' → (r, g, b)；算配色过渡用"""
+    h = str(h or "").strip().lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    try:
+        return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+    except Exception:
+        return (0, 0, 0)
 
 # 姿态模型里的 3D 飞机：dash_aircraft.py 里是低模顶点/面（纯数据），这里逐面算光照颜色
 try:
@@ -219,6 +450,11 @@ try:
     _PIL_AIR = True
 except Exception:
     _PIL_AIR = False
+
+try:                                    # 仪表板开源仪表内核（MIT：svg-gauge / liquid-gauge / justgage / arc2）
+    import 开源仪表 as _OGG
+except Exception:
+    _OGG = None
 
 
 def _air_face_normal(verts, f):
@@ -368,6 +604,56 @@ def _air_orient(verts, faces, mats=None):
 
 
 AIR_FACES, AIR_NORMALS, AIR_FLAT, AIR_CULL = _air_orient(DASH_AIR_V, DASH_AIR_F, DASH_AIR_M)
+
+# 3D 飞机涂装：以前三种灰白基础色只靠明暗区分，整机看着像纯色石膏模；
+# 现在按面在模型里的位置分块上色，逐面光照只压暗/提亮这块颜色，色相始终保留。
+# 坐标：+X 机头、+Y 机背、+Z 右翼，最长边归一化到 1（Z 为 ±0.5）。
+AIR_LIVERY = {
+    "body":  (0xf2, 0xf4, 0xf6),   # 机身：象牙白
+    "red":   (0xd8, 0x4a, 0x3e),   # 机头整流罩 / 尾翼 / 腰线：朱红
+    "wing":  (0x9e, 0xc4, 0xe8),   # 机翼与平尾上表面：淡钢蓝
+    "gold":  (0xf2, 0xb8, 0x46),   # 翼尖 / 前缘：琥珀黄
+    "glass": (0x2b, 0x4a, 0x6b),   # 座舱玻璃
+    "dark":  (0x3a, 0x42, 0x4e),   # 桨叶 / 轮胎 / 起落架
+    "belly": (0xb9, 0xc4, 0xcf),   # 机腹
+}
+
+
+def _air_livery_colors(verts, faces, normals, flats):
+    """按面中心坐标 + 法向 + 材质号，给每个面预分一块涂装色（只在导入时算一次）。"""
+    P = AIR_LIVERY
+    out = []
+    for k, f in enumerate(faces):
+        c = [sum(verts[i][j] for i in f) / len(f) for j in range(3)]
+        x, y, z = c
+        az = abs(z)
+        n = normals[k]
+        m = flats[k]
+        if x > 0.352 and az < 0.10:                       # 机头最前：桨毂 / 桨叶
+            col = P["dark"]
+        elif m == 2 and y < -0.082 and az < 0.075:         # 机腹下方：起落架 / 轮胎
+            col = P["dark"]
+        elif m == 2 and y > 0.052 and -0.14 < x < 0.18 and az < 0.062:
+            col = P["glass"]                              # 座舱玻璃
+        elif x < -0.255:                                   # 垂尾 / 平尾
+            col = P["red"]
+        elif x > 0.245 and az < 0.10:                      # 机头整流罩
+            col = P["red"]
+        elif az > 0.415:                                   # 翼尖色块
+            col = P["gold"]
+        elif az < 0.082 and -0.034 < y < 0.012:            # 机身腰线
+            col = P["red"]
+        elif abs(n[1]) > 0.55 and az > 0.085:              # 机翼 / 平尾上表面
+            col = P["wing"]
+        elif y < -0.035 and az < 0.10:                     # 机腹
+            col = P["belly"]
+        else:
+            col = P["body"]
+        out.append(col)
+    return tuple(out)
+
+
+AIR_BASE = _air_livery_colors(DASH_AIR_V, AIR_FACES, AIR_NORMALS, AIR_FLAT)
 
 
 def _clip_rect(pts, x0, y0, x1, y1):
@@ -521,6 +807,37 @@ def local_ipv4_list(include_loopback=True):
         ips.append("127.0.0.1")
     return ips
 
+
+# ---------- 数据转发：把解析结果勾几项，按周期 UDP / TCP 发给别人 ----------
+FWD_TARGETS = (("sub", "子软件"), ("raw", "其他软件"))
+FWD_TARGET_LABEL = dict(FWD_TARGETS)
+FWD_PROTOS = ("UDP", "TCP")
+# 默认：发子软件、UDP、本机 6100、500ms 一帧、还没勾数据
+FWD_DEF = {"on": False, "target": "sub", "proto": "UDP",
+           "ip": "127.0.0.1", "port": "6100", "ms": "500", "items": []}
+
+
+def fwd_payload(target, pairs):
+    """拼一帧要发出去的内容（bytes），没东西可发就返回 None
+
+    pairs：[(名称, 当前值)]，顺序 ＝ 用户勾选的顺序
+      · 子软件：逐行「名称=值」，每行 \\r\\n（子软件靠名称归位，名称也是自定义名的依据）
+      · 其他软件：只发值，逗号隔开，末尾回车（\\r\\n），别人按行 + 逗号就能切
+    值里的「—」＝这一路还没数据，按空串发，别把占位符当数值丢给对面。
+    """
+    def _clean(v):
+        s = str(v if v is not None else "").strip()
+        return "" if s in ("", "—", "-", "None", "nan") else s
+
+    clean = [(str(nm), _clean(v)) for nm, v in (pairs or [])]
+    if not clean:
+        return None
+    if target == "raw":
+        if not any(v for _, v in clean):
+            return None
+        return (",".join(v for _, v in clean) + "\r\n").encode("utf-8")
+    return ("\r\n".join("%s=%s" % (nm, v) for nm, v in clean) + "\r\n").encode("utf-8")
+
 DEFAULT_CFG = {
     "bind_addr": "0.0.0.0",
     "listen_port": "8000",
@@ -539,6 +856,7 @@ DEFAULT_CFG = {
     "send_hex": False,
     "ui_ms": 500,
     "hist_max": MAX_HISTORY,
+    "gps_clock": 1,         # NMEA 里有 UTC 日期+时间就自动校时（1 开 0 关）
     "stream_fmt": "HEX",
     "ip_modes": [],
     "rec_enable": True,
@@ -576,6 +894,8 @@ DEFAULT_CFG = {
     "tcpc_auto": True,
     "tcps_bind": "0.0.0.0",
     "tcps_port": "8000",
+    # ---- 数据转发（解析结果勾几项发出去）：on/target/proto/ip/port/ms/items ----
+    "forward": dict(FWD_DEF, items=[]),
 }
 
 # 报文三页的规则默认值（每页各存一份）
@@ -1028,6 +1348,9 @@ def ckbutton(*args, **kwargs):
     return ttk.Checkbutton(*args, **kwargs)
 
 
+_CK_KEEP = []          # 勾选框贴图（样式元素引用的是 Tk 图片名，得在进程里留活口）
+
+
 class TabHost(tk.Frame):
     """极简标签容器：接口和 ttk.Notebook 的常用那几样一致（add/select/index/tab），
     但标签条由界面自己画，省得系统那排标签在深色底上留白边。"""
@@ -1263,6 +1586,11 @@ class App:
             threading.Thread(target=self._alarm_beep_worker, daemon=True).start()
         page = str(getattr(self, "_pending_comm", "udp") or "udp")
         self.root.after(10, lambda p=page: self._set_comm(p))
+        # 上次关软件时数据转发还开着：等界面跑起来自动接着发（参数不对就安静地不启动）
+        _fwd0 = self._fwd_state()
+        self._fwd_sync_button()
+        if _fwd0.get("on") and _fwd0.get("items"):
+            self.root.after(1500, lambda: self._fwd_start(silent=True))
         if autolisten:
             self.root.after(250, self._autostart)
         if selftest:
@@ -1334,14 +1662,21 @@ class App:
             pass
 
     def _center_top(self, win, dy=24):
-        """把弹窗摆到主窗上方中间（宽度不够就按屏幕收一收）"""
+        """把弹窗摆到主窗上方中间（主窗最小化 / 宽度不够就按屏幕收一收）"""
         try:
             win.update_idletasks()
-            w = max(260, min(win.winfo_reqwidth() + 8, win.winfo_screenwidth() - 80))
-            h = max(140, min(win.winfo_reqheight() + 8, win.winfo_screenheight() - 140))
-            x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - w) // 2)
-            y = self.root.winfo_rooty() + dy
-            win.geometry("%dx%d+%d+%d" % (w, h, max(0, x), max(0, y)))
+            sx, sy, sw, sh = self._screen_box()
+            w = max(260, min(win.winfo_reqwidth() + 8, sw - 80))
+            h = max(140, min(win.winfo_reqheight() + 8, sh - 140))
+            hp = self._host_xywh(self.root)
+            if hp:
+                x = hp[0] + max(0, (hp[2] - w) // 2)
+                y = hp[1] + dy
+            else:                             # 主窗最小化了：屏幕中间，别跟着 -32000 跑
+                x = sx + max(0, (sw - w) // 2)
+                y = sy + max(dy, (sh - h) // 3)
+            x, y, w, h = self._clamp_pos(x, y, w, h)
+            win.geometry("%dx%d+%d+%d" % (w, h, x, y))
         except Exception:
             pass
 
@@ -1359,6 +1694,62 @@ class App:
         except Exception:
             pass
 
+    # ---------- 窗口摆位：主窗最小化时 winfo_rootx 是 -32000，跟着算会把弹窗摆到看不见的地方 ----------
+    def _screen_box(self):
+        """可视区域（逻辑像素）：多屏时给虚拟屏，拿不到就用主屏"""
+        try:
+            x, y = self.root.winfo_vrootx(), self.root.winfo_vrooty()
+            w, h = self.root.winfo_vrootwidth(), self.root.winfo_vrootheight()
+            if w > 200 and h > 200:
+                return x, y, w, h
+        except Exception:
+            pass
+        try:
+            return 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        except Exception:
+            return 0, 0, 1280, 800
+
+    def _host_xywh(self, host=None):
+        """host（默认主窗）在屏幕上的位置；被最小化 / 整窗在屏幕外就返回 None"""
+        host = host if host is not None else self.root
+        try:
+            if host.state() == "iconic":
+                return None
+            x, y = host.winfo_rootx(), host.winfo_rooty()
+            w, h = host.winfo_width(), host.winfo_height()
+        except Exception:
+            return None
+        sx, sy, sw, sh = self._screen_box()
+        if x <= -10000 or y <= -10000 or w <= 1 or h <= 1:
+            return None
+        if x + w < sx + 40 or y + h < sy + 40 or x > sx + sw - 40 or y > sy + sh - 40:
+            return None
+        return x, y, w, h
+
+    def _clamp_pos(self, x, y, w, h, m=12):
+        """把 (x,y,w,h) 收进屏幕里，保证整窗（含标题栏）都看得见"""
+        sx, sy, sw, sh = self._screen_box()
+        w = max(160, min(int(w), sw - 2 * m))
+        h = max(120, min(int(h), sh - 2 * m))
+        x = max(sx + m, min(int(x), sx + sw - w - m))
+        y = max(sy + m, min(int(y), sy + sh - h - m))
+        return x, y, w, h
+
+    def _win_offscreen(self, win):
+        """这个窗体现在摆在屏幕外（含 -32000 那个最小化哨兵位）吗"""
+        try:
+            if win.state() == "iconic":
+                return False
+            x, y = win.winfo_rootx(), win.winfo_rooty()
+            w, h = win.winfo_width(), win.winfo_height()
+        except Exception:
+            return False
+        if x <= -10000 or y <= -10000:
+            return True
+        sx, sy, sw, sh = self._screen_box()
+        return (x + w < sx + 30 or y + h < sy + 30
+                or x > sx + sw - 30 or y > sy + sh - 30)
+
     def _top_show(self, win, focus=True):
         """控件摆好、位置算好之后再一次性显示：避免先冒出一个默认大小的小窗（一闪而过）
         配套用法：建窗后立刻 win.withdraw()，收尾调这个"""
@@ -1372,6 +1763,19 @@ class App:
             win.update_idletasks()
         except Exception:
             pass
+        # 兜底：算出来的位置在屏幕外（主窗最小化时最常见的坑）就摆回屏幕中间，
+        # 否则带 grab 的对话框会「看得见的窗点不动、看不见的窗在吃输入」
+        if self._win_offscreen(win):
+            try:
+                w = max(win.winfo_width(), win.winfo_reqwidth())
+                h = max(win.winfo_height(), win.winfo_reqheight())
+                sx, sy, sw, sh = self._screen_box()
+                x, y, w, h = self._clamp_pos(sx + (sw - w) // 2,
+                                            sy + max(60, (sh - h) // 3), w, h)
+                win.geometry("%dx%d+%d+%d" % (w, h, x, y))
+                win.update_idletasks()
+            except Exception:
+                pass
         if focus:
             try:
                 win.focus_force()
@@ -1400,7 +1804,7 @@ class App:
         box = tk.Frame(win, bg=BG)
         box.pack(fill="both", expand=True, padx=18, pady=14)
         tk.Label(box, text=text, bg=BG, fg=TEXT, font=UI_FONT, justify="left",
-                 anchor="w", wraplength=360).pack(anchor="w")
+                 anchor="w", wraplength=_dp(360)).pack(anchor="w")
 
         def close(*_a):
             try:
@@ -1420,15 +1824,23 @@ class App:
             win.update_idletasks()
             w = max(300, win.winfo_reqwidth() + 40)
             h = win.winfo_reqheight() + 10
-            x = host.winfo_rootx() + max(0, (host.winfo_width() - w) // 2)
-            y = host.winfo_rooty() + max(60, (host.winfo_height() - h) // 2)
+            hp = self._host_xywh(host) or self._host_xywh(self.root)
+            sx, sy, sw, sh = self._screen_box()
+            if hp:
+                x = hp[0] + max(0, (hp[2] - w) // 2)
+                y = hp[1] + max(60, (hp[3] - h) // 2)
+            else:                              # 主窗最小化：摆屏幕中间
+                x = sx + max(0, (sw - w) // 2)
+                y = sy + max(60, (sh - h) // 3)
+            x, y, w, h = self._clamp_pos(x, y, w, h)
             win.geometry("%dx%d+%d+%d" % (w, h, x, y))
         except Exception:
             pass
         win.deiconify()
         win.lift()
         try:
-            win.grab_set()
+            if not self._win_offscreen(win):
+                win.grab_set()
         except Exception:
             pass
         try:
@@ -1459,7 +1871,7 @@ class App:
         box = tk.Frame(win, bg=BG)
         box.pack(fill="both", expand=True, padx=18, pady=14)
         tk.Label(box, text=text, bg=BG, fg=TEXT, font=UI_FONT, justify="left",
-                 anchor="w", wraplength=360).pack(anchor="w")
+                 anchor="w", wraplength=_dp(360)).pack(anchor="w")
 
         def close(ok=False, *_a):
             res["ok"] = bool(ok)
@@ -1482,15 +1894,23 @@ class App:
             win.update_idletasks()
             w = max(300, win.winfo_reqwidth() + 40)
             h = win.winfo_reqheight() + 10
-            x = host.winfo_rootx() + max(0, (host.winfo_width() - w) // 2)
-            y = host.winfo_rooty() + max(60, (host.winfo_height() - h) // 2)
+            hp = self._host_xywh(host) or self._host_xywh(self.root)
+            sx, sy, sw, sh = self._screen_box()
+            if hp:
+                x = hp[0] + max(0, (hp[2] - w) // 2)
+                y = hp[1] + max(60, (hp[3] - h) // 2)
+            else:                              # 主窗最小化：摆屏幕中间，别跟着 -32000 跑
+                x = sx + max(0, (sw - w) // 2)
+                y = sy + max(60, (sh - h) // 3)
+            x, y, w, h = self._clamp_pos(x, y, w, h)
             win.geometry("%dx%d+%d+%d" % (w, h, x, y))
         except Exception:
             pass
         win.deiconify()
         win.lift()
         try:
-            win.grab_set()
+            if not self._win_offscreen(win):
+                win.grab_set()
             win.focus_force()
         except Exception:
             pass
@@ -1513,99 +1933,107 @@ class App:
                 pass
         self.win_w, self.win_h = self._def_size()
         self.root.geometry("%dx%d" % (self.win_w, self.win_h))
-        self.root.minsize(1280, 768)
+        self.root.minsize(_dp(1280), _dp(768))
+        self.root.bind("<Control-t>", lambda _e: self._switch_theme())   # Ctrl+T 切浅色/深色
         self._apply_window_icon()
 
 
-        style = ttk.Style(self.root)
+        self._apply_web_theme()
+
+    def _apply_web_theme(self):
+        """套 tkwebui 的 Web 风格主题，再把本软件自己的样式名挂回去
+
+        界面按钮/输入框/下拉框/表格/滚动条统一由 tkwebui 换肤（圆角、悬浮反馈），
+        浅色 / 深色两套调色板来自 ui_theme；原有的 Accent./Stop./Alarm. 等样式名
+        通过「克隆 tkwebui 的布局」保留，满屏老代码不用逐个改。
+        """
         try:
-            style.theme_use("clam")
-        except tk.TclError:
+            skin.apply(self.root, THEME_MODE)      # 把浅/深调色板塞给 tkwebui 再上主题
+        except Exception as e:
+            print("tkwebui 主题没套上：", e)
+        st = ttk.Style(self.root)
+        try:
+            st.theme_use(ui.THEME)
+        except Exception:
             pass
-        style.configure(".", background=BG, foreground=TEXT, font=UI_FONT)
-        style.configure("TFrame", background=BG)
-        style.configure("TLabel", background=BG, foreground=TEXT, font=UI_FONT)
-        style.configure("Sub.TLabel", background=BG, foreground=SUBTEXT, font=SMALL)
-        style.configure("TButton", background=PANEL2, foreground=TEXT, borderwidth=0,
-                        focusthickness=0, padding=(12, 5), font=SMALL)
-        style.map("TButton", background=[("active", "#2b3947"), ("disabled", "#1a2028")],
-                  foreground=[("disabled", "#5a6674")])
-        style.configure("Accent.TButton", background=ACCENT, foreground="#0b1a12",
-                        font=("Microsoft YaHei UI", 9, "bold"))
-        style.map("Accent.TButton", background=[("active", "#28a878")],
-                  foreground=[("active", "#0b1a12")])
-        # 串口「停止」按钮：在收的时候给个暖色，一眼看出哪个口还开着
-        style.configure("Stop.TButton", background="#3a2a20", foreground="#f0a868")
-        style.map("Stop.TButton", background=[("active", "#4a3527")],
-                  foreground=[("active", "#ffc088")])
-        style.configure("TEntry", fieldbackground=PANEL2, foreground=TEXT,
-                        insertcolor=TEXT, borderwidth=1, padding=(6, 3),
-                        bordercolor="#2f3d4b", lightcolor="#2f3d4b", darkcolor="#2f3d4b")
-        style.configure("TCombobox", fieldbackground=PANEL2, background=PANEL2,
-                        foreground=TEXT, arrowcolor=SUBTEXT, borderwidth=1,
-                        padding=(6, 3), arrowsize=12,
-                        bordercolor="#2f3d4b", lightcolor="#2f3d4b", darkcolor="#2f3d4b")
-        style.map("TCombobox",
-                  bordercolor=[("active", "#3d4d5e"), ("focus", ACCENT2)],
-                  fieldbackground=[("readonly", PANEL2), ("disabled", PANEL)],
-                  foreground=[("readonly", TEXT), ("disabled", SUBTEXT)],
-                  background=[("readonly", PANEL2), ("active", "#2b3947")],
-                  arrowcolor=[("active", TEXT)],
-                  selectbackground=[("readonly", PANEL2)],
-                  selectforeground=[("readonly", TEXT)])
+        # 主按钮：直接用 tkwebui 的 Primary 圆角底（强调色来自调色板）
         try:
-            self.root.option_add("*TCombobox*Listbox.background", PANEL2)
+            st.layout("Accent.TButton", st.layout("Primary.TButton"))
+            st.configure("Accent.TButton", foreground="#ffffff",
+                         font=("Microsoft YaHei UI", 9, "bold"))
+            st.map("Accent.TButton", foreground=[("disabled", PAL["disabled"])])
+        except Exception:
+            pass
+        # 串口「停止」按钮：暖色字，一眼看出哪个口还开着
+        try:
+            st.layout("Stop.TButton", st.layout("TButton"))
+            st.configure("Stop.TButton", foreground=WARN)
+        except Exception:
+            pass
+        st.configure("Sub.TLabel", background=BG, foreground=SUBTEXT, font=SMALL)
+        # tkwebui 的按钮留白偏大，按本软件的字号收一档，免得定宽按钮把字裁掉
+        # （统一代缩放已经撤掉，这里的像素自己按缩放系数换算）
+        try:
+            st.configure("TButton", font=SMALL, padding=(_dp(9), _dp(5)))
+            st.configure("TCombobox", font=SMALL)
+            st.configure("TCheckbutton", font=SMALL)
+            st.configure("TRadiobutton", font=SMALL)
+        except Exception:
+            pass
+        # 表格：等宽字 + 行高 27（tkwebui 默认正文字体，数字会左右跳）
+        st.configure("Treeview", background=PANEL, fieldbackground=PANEL, foreground=TEXT,
+                     rowheight=_dp(27), font=MONO, borderwidth=0)
+        st.configure("Treeview.Heading", background=PANEL2, foreground=SUBTEXT,
+                     font=TINY, padding=(_dp(6), _dp(5)), relief="flat")
+        st.map("Treeview", background=[("selected", SEL)],
+               foreground=[("selected", TEXT)])
+        st.configure("Alarm.Treeview", background=PANEL, fieldbackground=PANEL,
+                     foreground=TEXT, rowheight=_dp(27), font=MONO, borderwidth=0)
+        st.map("Alarm.Treeview", background=[("selected", SEL)],
+               foreground=[("selected", ERR)])
+        # 标签页：选中页用稍亮的底 + 强调色字
+        st.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(0, 0, 0, 0),
+                     bordercolor=BG, lightcolor=BG, darkcolor=BG)
+        st.configure("TNotebook.Tab", background=BG, foreground=SUBTEXT,
+                     borderwidth=0, padding=(_dp(18), _dp(7)), font=SMALL,
+                     bordercolor=BG, lightcolor=BG, darkcolor=BG)
+        st.map("TNotebook.Tab",
+               background=[("selected", PANEL2), ("active", PAL["hover"])],
+               foreground=[("selected", ACCENT), ("active", TEXT)],
+               font=[("selected", ("Microsoft YaHei UI", 9, "bold"))])
+        try:
+            self.root.option_add("*TCombobox*Listbox.background", PANEL)
             self.root.option_add("*TCombobox*Listbox.foreground", TEXT)
-            self.root.option_add("*TCombobox*Listbox.selectBackground", "#243447")
+            self.root.option_add("*TCombobox*Listbox.selectBackground", SEL)
             self.root.option_add("*TCombobox*Listbox.selectForeground", TEXT)
         except Exception:
             pass
-        self._install_check_style(style)
-        style.configure("TCheckbutton", background=PANEL, foreground=SUBTEXT, font=SMALL)
-        style.map("TCheckbutton", background=[("active", PANEL)],
-                  foreground=[("active", TEXT)])
+        self._install_check_style(st)
+        st.configure("TCheckbutton", background=PANEL, foreground=SUBTEXT, font=SMALL)
+        st.map("TCheckbutton", background=[("active", PANEL)],
+               foreground=[("active", TEXT)])
 
-        # 标签页：未选中是深灰底，选中是稍亮的底 + 绿字加粗（一眼能看出在哪一页）
-        style.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(0, 0, 0, 0),
-                        bordercolor=BG, lightcolor=BG, darkcolor=BG)
+    def _switch_theme(self):
+        """顶栏切浅色 / 深色：记到 config\\界面主题.json，然后重启自己
 
-        style.configure("TNotebook.Tab", background=BG, foreground=SUBTEXT,
-                        borderwidth=0, padding=(18, 7), font=SMALL,
-                        bordercolor=BG, lightcolor=BG, darkcolor=BG)
-        style.map("TNotebook.Tab",
-                  background=[("selected", PANEL2), ("active", "#1f2833")],
-                  foreground=[("selected", ACCENT), ("active", TEXT)],
-                  font=[("selected", ("Microsoft YaHei UI", 9, "bold"))])
-
-        style.configure("Treeview", background=PANEL, fieldbackground=PANEL,
-                        foreground=TEXT, rowheight=27, borderwidth=0, font=MONO,
-                        bordercolor=BG, lightcolor=BG, darkcolor=BG)
-        style.configure("Treeview.Heading", background=PANEL2, foreground=SUBTEXT,
-                        font=TINY, borderwidth=0, padding=(6, 5))
-        style.map("Treeview", background=[("selected", "#243447")],
-                  foreground=[("selected", TEXT)])
-        # 选中行也保持红字（报警超限的行，鼠标点中不该变白）
-        style.configure("Alarm.Treeview", background=PANEL, fieldbackground=PANEL,
-                        foreground=TEXT, rowheight=27, borderwidth=0, font=MONO,
-                        bordercolor=BG, lightcolor=BG, darkcolor=BG)
-        style.map("Alarm.Treeview", background=[("selected", "#243447")],
-                  foreground=[("selected", ERR)])
-        style.configure("Vertical.TScrollbar", background=BORDER, troughcolor=BG,
-                        bordercolor=BG, lightcolor=BG, darkcolor=BG,
-                        arrowcolor=SUBTEXT, arrowsize=10, width=11)
-        style.configure("Horizontal.TScrollbar", background=BORDER, troughcolor=BG,
-                        bordercolor=BG, lightcolor=BG, darkcolor=BG,
-                        arrowcolor=SUBTEXT, arrowsize=10)
-        # 内容不足一屏时滚动条是 disabled 状态，clam 会退回默认亮灰底，
-        # 在深色界面上就是一道刺眼的白条，所以把 disabled/active/pressed 全部压成深色
-        for _sb in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
-            style.map(_sb,
-                      background=[("disabled", BORDER), ("pressed", "#3c4d5f"),
-                                  ("active", "#34424f")],
-                      arrowcolor=[("disabled", "#3a4653"), ("active", TEXT)],
-                      bordercolor=[("disabled", BG)], lightcolor=[("disabled", BG)],
-                      darkcolor=[("disabled", BG)],
-                      troughcolor=[("disabled", BG), ("!disabled", BG)])
+        主题只能在开窗那一刻定（tkwebui 的圆角元素注册后不能重建），所以切完自动重启；
+        配置、记录都在文件里，重启不丢。
+        """
+        new = "dark" if THEME_MODE == "light" else "light"
+        skin.save_mode(new, THEME_FILE)
+        try:
+            self._save_config()
+        except Exception:
+            pass
+        # 先放掉运行锁：不然重启后的自己被判成「已有实例」，自动记录会被关掉
+        try:
+            if App._inst_lock is not None:
+                App._inst_lock.close()
+                App._inst_lock = None
+        except Exception:
+            pass
+        self._closing = True
+        skin.relaunch(self.root, delay_ms=700)
 
     def _def_size(self):
         """默认开窗尺寸：按 2480x1636 物理像素换算成这层窗口用的坐标
@@ -1615,6 +2043,8 @@ class App:
         最终量出来的窗口就是用户要求的那张截图的尺寸。
         """
         tw, th = TARGET_W, TARGET_H
+        if UI_SCALE > 1.01:               # 已 DPI 感知：Tk 坐标=物理像素
+            return (max(900, int(round(tw))), max(560, int(round(th))))
         ratio = 1.0
         try:
             # GetScaleFactorForDevice 不受进程 DPI 感知影响，未声明感知时也返回真实缩放（200）
@@ -1670,44 +2100,91 @@ class App:
         self.root.geometry("%dx%d+%d+%d" % (w, h, x, ay + 8))
 
     # ==================== 顶栏 ====================
-    def _ck_image(self, on):
-        """用 tk.PhotoImage 画方框（选中=绿底 + 深色勾，未选中=空框）；右侧留 5px 透明当间距"""
-        S = 18
-        W = S + 5
-        img = tk.PhotoImage(width=W, height=S)
-        img.put(PANEL2, to=(0, 0, S, S))                    # 底色
-        edge = ACCENT if on else "#4a5a6b"
-        for x0, y0, x1, y1 in ((1, 1, S - 1, 2), (1, S - 2, S - 1, S - 1),
-                               (1, 1, 2, S - 1), (S - 2, 1, S - 1, S - 1)):
-            img.put(edge, to=(x0, y0, x1, y1))              # 一圈边框
+    @staticmethod
+    def _ck_pil(on, hot=False, gap=8):
+        """画一张勾选框（PIL 图，20×20 + 右侧 gap 透明留白）：4× 超采样后缩回
+
+        右侧留白直接画进图里：ttk 的 image element 那个 padding 选项不生效，
+        不然勾子和文字会贴在一起。
+        """
+        S, ss = 20, 4
+        W = S * ss
+        img = _PILImage.new("RGBA", (W, W), (0, 0, 0, 0))
+        d = _PILDraw.Draw(img)
+        pad = int(1.0 * ss)                      # 留 1 逻辑像素，圆角不被切
+        box = (pad, pad, W - 1 - pad, W - 1 - pad)
         if on:
-            img.put(ACCENT, to=(2, 2, S - 2, S - 2))        # 内部填绿
-            # 勾：两段折线，每点盖 3x3，看着够粗
-            for (ax, ay, bx, by) in ((4, 10, 7, 13), (7, 13, 13, 6)):
-                steps = max(abs(bx - ax), abs(by - ay)) * 3
-                for i in range(steps + 1):
-                    x = ax + (bx - ax) * i / float(steps)
-                    y = ay + (by - ay) * i / float(steps)
-                    xi, yi = int(round(x)) - 1, int(round(y)) - 1
-                    img.put("#0b1116", to=(max(2, xi), max(2, yi),
-                                           min(S - 2, xi + 3), min(S - 2, yi + 3)))
-        # 圆角 + 右侧间距都做成透明
-        for x in range(W):
+            base = _hex_rgb(ACCENT)
+            face = _rgb_hex(_lerp_rgb(base, (255, 255, 255), 0.10 if hot else 0.0))
+            edge = _rgb_hex(_lerp_rgb(base, (0, 0, 0), 0.20))
+        else:
+            face = PANEL2
+            edge = _rgb_hex(_lerp_rgb(_hex_rgb(BORDER), _hex_rgb(SUBTEXT),
+                                      0.42 if hot else 0.26))
+        d.rounded_rectangle(box, radius=int(5.5 * ss), fill=face, outline=edge,
+                            width=max(1, int(round(1.3 * ss))))
+        if on:
+            w = max(2, int(round(2.4 * ss)))     # 勾的线宽
+            p1, p2, p3 = ((5.4 * ss, 10.3 * ss), (8.4 * ss, 13.2 * ss),
+                          (14.6 * ss, 6.6 * ss))
+            d.line((p1, p2, p3), fill="#ffffff", width=w, joint="curve")
+            r = w / 2.0                          # 圆头：线两端补圆点，别留斜口
+            for (x, y) in (p1, p3):
+                d.ellipse((x - r, y - r, x + r, y + r), fill="#ffffff")
+        img = img.resize((S, S), _PILImage.BOX)
+        if not gap:
+            return img
+        out = _PILImage.new("RGBA", (S + gap, S), (0, 0, 0, 0))
+        out.paste(img, (0, 0))
+        return out
+
+    def _ck_image(self, on, hot=False):
+        """勾选框贴图：交给 Pillow 画（圆角和高缩放下 Tk 逐像素画全是台阶）
+
+        没装 Pillow 就退回老的像素画法，功能不受影响。
+        """
+        if not _PIL_AIR:
+            return self._ck_image_px(on)
+        return _PILImageTk.PhotoImage(self._ck_pil(on, hot))
+
+    @staticmethod
+    def _ck_image_px(on, gap=8):
+        """没装 Pillow 时的老画法（像素拼勾，边缘会硬一点）"""
+        S = 20
+        img = tk.PhotoImage(width=S + gap, height=S)
+        img.put(ACCENT if on else PANEL2, to=(1, 1, S - 1, S - 1))
+        edge = ACCENT if on else "#4a5a6b"
+        img.put(edge, to=(1, 1, S - 1, 2))
+        img.put(edge, to=(1, S - 2, S - 1, S - 1))
+        img.put(edge, to=(1, 1, 2, S - 1))
+        img.put(edge, to=(S - 2, 1, S - 1, S - 1))
+        if on:
+            img.put("#0b1116", to=(4, 9, 9, 16))
+            img.put("#0b1116", to=(8, 13, 16, 16))
+        for x in range(S):
             for y in range(S):
-                if x >= S or ((x in (0, S - 1)) or (y in (0, S - 1))):
-                    if x >= S or (x < 2 or x > S - 3) and (y in (0, S - 1)):
-                        img.transparency_set(x, y, True)
+                if ((x in (1, S - 2) and y in (1, S - 2)) or x == 0 or y == 0
+                        or x == S - 1 or y == S - 1):
+                    img.transparency_set(x, y, True)
         return img
 
     def _install_check_style(self, style):
-        """自绘勾选框：选中是绿色方框 + 深色勾，未选中是空方框（Tk 自带主题画的是叉号）"""
+        """自绘勾选框：选中是圆角实底 + 白色勾，未选中是细边空框（Tk 自带主题画的是叉号）"""
         try:
             self._ck_off = self._ck_image(False)
+            self._ck_off_hot = self._ck_image(False, hot=True)
             self._ck_on = self._ck_image(True)
+            self._ck_on_hot = self._ck_image(True, hot=True)
+            self._ck_imgs = [self._ck_off, self._ck_off_hot,
+                             self._ck_on, self._ck_on_hot]      # 留住引用，别被回收
+            _CK_KEEP.extend(self._ck_imgs)      # 样式是进程级的：图也挂到模块上，防窗口关了被回收
             try:
-                style.element_create("CK.indicator", "image", self._ck_off,
-                                     ("selected", self._ck_on), border=1,
-                                     padding=(0, 0, 5, 0), sticky="")
+                style.element_create(
+                    "CK.indicator", "image", self._ck_off,
+                    ("selected", "active", self._ck_on_hot),
+                    ("selected", self._ck_on),
+                    ("active", self._ck_off_hot),
+                    border=1, padding=(0, 0, 0, 0), sticky="")
             except tk.TclError:
                 pass                    # 同进程里已经建过（多开窗口），复用原来的
             style.layout("CK.TCheckbutton", [
@@ -1751,6 +2228,8 @@ class App:
         self.page_tip.pack(side="left", padx=(8, 0))
         self._head = head
         head.bind("<Configure>", lambda _e: self._fit_page_tip(), add="+")
+        # 开窗瞬间尺寸还没排定，可能误把提示收起来；等布局稳定后再校准一次
+        self.root.after(200, self._fit_page_tip)
         self.comm = "udp"
 
         # 右侧：时钟 · 状态 · 开始/停止
@@ -1758,6 +2237,23 @@ class App:
         self.clock_label = tk.Label(head, textvariable=self.clock_var, bg=PANEL, fg=TEXT,
                                     font=("Consolas", 15, "bold"))
         self.clock_label.pack(side="right", padx=(14, 2))
+        self.theme_btn = ttk.Button(head, width=5,
+                                    text=("深色" if THEME_MODE == "light" else "浅色"),
+                                    command=self._switch_theme)
+        self.theme_btn.pack(side="right", padx=(0, 8))
+        # GPS 校时：NMEA 里带 UTC 日期+时间就自动改本机时间；点一下可以关掉
+        self.gps_clock_on = True             # 配置里读，见 _apply_config
+        self._gps_parts = {"date": None, "time": None, "at": 0.0}
+        self._gps_try_at = 0.0               # 上次校时尝试（限流，别每条语句都改系统时间）
+        self._gps_state = "off"              # off / idle / ok / admin / err
+        self.gps_btn = tk.Label(head, text=" GPS 校时 开 ", bg=PANEL2, fg=SUBTEXT,
+                                font=TINY, cursor="hand2", padx=6, pady=2,
+                                highlightthickness=1, highlightbackground=BORDER)
+        self.gps_btn.pack(side="right", padx=(0, 8))
+        self.gps_btn.bind("<Button-1>", lambda e: self._toggle_gps_clock())
+        self.gps_btn.bind("<Enter>", lambda e: self.gps_btn.configure(bg=PAL["active"]))
+        self.gps_btn.bind("<Leave>", lambda e: self.gps_btn.configure(bg=PANEL2))
+        self._paint_gps_btn()
         self.badge = tk.Label(head, text="未运行", bg=PANEL2, fg=SUBTEXT, font=SMALL,
                               padx=10, pady=3, highlightthickness=1,
                               highlightbackground=BORDER)
@@ -1794,12 +2290,16 @@ class App:
             head.update_idletasks()
             need = (self.page_mark.winfo_reqwidth() + self.page_pick.winfo_reqwidth()
                     + self.btn_listen.winfo_reqwidth() + self.badge.winfo_reqwidth()
-                    + self.clock_label.winfo_reqwidth() + tip.winfo_reqwidth() + 70)
+                    + self.clock_label.winfo_reqwidth() + self.theme_btn.winfo_reqwidth()
+                    + self.gps_btn.winfo_reqwidth()
+                    + tip.winfo_reqwidth() + 56)
             narrow = head.winfo_width() < need
             if narrow and tip.winfo_manager():
                 tip.pack_forget()
             elif not narrow and not tip.winfo_manager():
-                tip.pack(side="left", padx=(8, 0), before=self.btn_listen)
+                # 放回页面下拉框右边（clock_label 是第一行里紧跟下拉框的那一个），
+                # 别塞到「开始监听」左边去了
+                tip.pack(side="left", padx=(8, 0), before=self.clock_label)
         except Exception:
             pass
 
@@ -2622,6 +3122,15 @@ class App:
         self.mb_params.pack_forget()
         self.mt_params.pack_forget()
         self.can_params.pack_forget()
+        # PLC / OPC UA 这两页的连接参数都在左栏卡片里，顶栏这一行干脆收起来，
+        # 别留一条空白带（以前这行空着还占着高度，看着像界面缺了一块）
+        try:
+            if mode in ("ind", "ua"):
+                self.params_holder.pack_forget()
+            elif not self.params_holder.winfo_ismapped():
+                self.params_holder.pack(side="top", fill="x", padx=PAD + 2, pady=(0, 9))
+        except Exception:
+            pass
         if modbus:
             if mode == "mt":
                 self.mt_params.pack(side="left", fill="y")
@@ -2808,7 +3317,8 @@ class App:
         elif self.comm == "tcps":
             idle = "TCP 未监听"
             if self._alive(self.tcps_thread):
-                n = len(self.tcps_clients)
+                with self._tcps_lock:
+                    n = len(self.tcps_clients)
                 here = "TCP服务端 %s%s" % (self.tcps_port_var.get() or "?",
                                           ("·%d 客户端" % n) if n else "")
         elif self.comm == "mt":
@@ -3080,7 +3590,7 @@ class App:
                                  "body": body, "frame": f, "pady": pady}
 
         def hover(on):
-            col = "#1f2833" if on else PANEL
+            col = PAL["active"] if on else PANEL
             for w in (head, arrow, ttl):
                 try:
                     w.configure(bg=col)
@@ -3284,15 +3794,12 @@ class App:
         self.defs_and_rule = tk.BooleanVar(value=False)
         ckbutton(b, text="规则与「数据定义」同时生效", variable=self.defs_and_rule,
                  command=self._on_mode_change).pack(anchor="w")
-        _ui_text(b, "勾「逐项取值」就按「数据定义」的范围取，不再按分隔符切；\n"
-                    "再勾「同时生效」两套结果都显示",
-                 font=TINY, wraplength=412, justify="left").pack(anchor="w", pady=(3, 7))
 
         row = tk.Frame(b, bg=PANEL)
         row.pack(fill="x")
         self.ip_row = row                # CAN 这页没有 IP，切过去时整行收起来
         _ui_text(row, "按来源 IP 分流").pack(side="left")
-        ttk.Button(row, text="设置…", width=7,
+        ttk.Button(row, text="设置", width=7,
                    command=self._edit_ip_modes).pack(side="left", padx=(8, 8))
         self.ip_mode_hint = tk.Label(row, text="", bg=PANEL, fg=SUBTEXT, font=TINY)
         self.ip_mode_hint.pack(side="left")
@@ -3300,7 +3807,7 @@ class App:
         self._refresh_ip_mode_hint()
 
         self.rule_hint = tk.Label(b, text="", bg=PANEL, fg=SUBTEXT, font=TINY,
-                                  wraplength=400, justify="left", anchor="w",
+                                  wraplength=_dp(400), justify="left", anchor="w",
                                   height=2)
         self.rule_hint.pack(fill="x", pady=(6, 0))
 
@@ -3320,9 +3827,8 @@ class App:
                                  font=MONO, wrap="word", padx=8, pady=5)
         self.send_text.pack(fill="x")
         self.send_text.insert("1.0", "12.34,56.78,101.5")
-        self.send_hex_hint = _ui_text(b, "勾上「十六进制发送」时按 HEX 输入，用空格分隔，如 68 04",
-                                      font=TINY, wraplength=LEFT_W - 2 * PAD - 20,
-                                      justify="left")
+        self.send_hex_hint = _ui_text(b, "HEX 用空格分隔，如 68 04",
+                                      font=TINY, justify="left")
         self.send_hex_hint.pack(anchor="w", pady=(5, 0))
 
     # ---------- 左栏：写线圈 / 写保持寄存器 / 读一次 ----------
@@ -3387,9 +3893,9 @@ class App:
     def _mb_make_tree(self, holder, cols, height=5):
         """报文表用的深色 Treeview + 竖滚动条（两张卡各一棵，样式共用）"""
         st = ttk.Style(self.root)       # 表里字比正文小一号，报文才不会被切
-        st.configure("MB.Treeview", font=("Consolas", 8), rowheight=23,
+        st.configure("MB.Treeview", font=("Consolas", 8), rowheight=_dp(23),
                      bordercolor=BG, lightcolor=BG, darkcolor=BG)
-        st.configure("MB.Treeview.Heading", font=TINY, padding=(4, 4))
+        st.configure("MB.Treeview.Heading", font=TINY, padding=(_dp(4), _dp(4)))
         tree = ttk.Treeview(holder, columns=tuple(c[0] for c in cols), show="headings",
                             height=height, style="MB.Treeview")
         for c, t, w, a, sst, mn in cols:
@@ -3399,7 +3905,7 @@ class App:
         tree.configure(yscrollcommand=sb.set)
         tree.pack(side="left", fill="x", expand=True)
         sb.pack(side="right", fill="y")
-        tree.tag_configure("odd", background="#1a2129")
+        tree.tag_configure("odd", background=ZEBRA)
         return tree
 
     def _build_mb_rtu_card(self, parent):
@@ -3407,8 +3913,8 @@ class App:
         self.frame_mbrtu = f
         self.frame_mb = f               # 老代码 / 老测试还认这个名字
         b = f.body
-        _ui_text(b, "端口报文表（只读）：在「端口配置 → 端口设置 → MODBUS RTU / ASCII」里加 / 改。",
-                 font=TINY, wraplength=420, justify="left").pack(anchor="w", pady=(0, 7))
+        _ui_text(b, "在「端口设置」里加 / 改。",
+                 font=TINY).pack(anchor="w", pady=(0, 6))
 
         holder = tk.Frame(b, bg=BG)
         holder.pack(fill="x", pady=(0, 6))
@@ -3419,15 +3925,15 @@ class App:
             ("poll", "周期ms", 66, "center", False, 66)), height=5)
 
         self.mb_hint = tk.Label(b, text="", bg=PANEL, fg=SUBTEXT, font=TINY,
-                                wraplength=400, justify="left", anchor="w")
+                                wraplength=_dp(400), justify="left", anchor="w")
         self.mb_hint.pack(fill="x", pady=(5, 0))
 
     def _build_mb_tcp_card(self, parent):
         f = self._section(parent, "Modbus TCP 报文轮询", pady=(0, GAP))
         self.frame_mbtcp = f
         b = f.body
-        _ui_text(b, "勾「启用」的按周期从网口发；目标 IP 见顶栏。",
-                 font=TINY, wraplength=420, justify="left").pack(anchor="w", pady=(0, 7))
+        _ui_text(b, "发往顶栏的目标 IP。",
+                 font=TINY).pack(anchor="w", pady=(0, 6))
 
         holder = tk.Frame(b, bg=BG)
         holder.pack(fill="x", pady=(0, 6))
@@ -3787,7 +4293,7 @@ class App:
                  font=TINY).pack(side="left", padx=(6, 0))
 
         prev = tk.Label(pad, text="", bg=PANEL, fg=SUBTEXT, font=SMALL,
-                        wraplength=430, justify="left")
+                        wraplength=_dp(430), justify="left")
         prev.grid(row=4, column=0, columnspan=6, sticky="w", pady=(2, 0))
 
         lkind = lab("数据类型", 5)
@@ -3814,8 +4320,8 @@ class App:
         ckbutton(pad, text="启用", variable=on_var).grid(
             row=6, column=5, padx=(8, 0), sticky="w", pady=(2, 0))
 
-        tk.Label(pad, text="报文只用于 Modbus TCP；Serial Port 的报文在「端口设置 → 报文表」里加",
-                 bg=PANEL, fg=SUBTEXT, font=TINY, wraplength=430,
+        tk.Label(pad, text="Serial Port 的报文在「端口设置」里加",
+                 bg=PANEL, fg=SUBTEXT, font=TINY, wraplength=_dp(430),
                  justify="left").grid(
             row=7, column=0, columnspan=6, sticky="w", pady=(6, 0))
 
@@ -3826,7 +4332,7 @@ class App:
                                  state="readonly", values=MB_ORDERS)
         order_box.grid(row=8, column=1, padx=(12, 0), sticky="w", pady=(8, 0))
         lorderhint = tk.Label(pad, text="", bg=PANEL, fg=SUBTEXT, font=TINY,
-                              wraplength=180, justify="left")
+                              wraplength=_dp(180), justify="left")
         lorderhint.grid(row=8, column=2, columnspan=4, padx=(8, 0),
                         sticky="w", pady=(8, 0))
 
@@ -4170,10 +4676,6 @@ class App:
                   justify="center").pack(side="left", padx=(8, 6))
         _ui_text(row, "ms（0 = 每帧）", font=TINY).pack(side="left")
         self.ui_ms.trace_add("write", lambda *a: self._on_ui_ms_change())
-        self.ui_hint = _ui_text(b, "解析结果 / 报文流的刷新间隔（ms）。",
-                                font=TINY, wraplength=LEFT_W - 2 * PAD - 20,
-                                justify="left")
-        self.ui_hint.pack(anchor="w", pady=(5, 0))
 
         self.latest_keys = []
         self.latest_labels = []
@@ -4193,9 +4695,7 @@ class App:
         f = self._section(parent, "CAN 总线")
         self.frame_can = f
         b = f.body
-        _ui_text(b, "标准帧 / 扩展帧 / 远程帧都能收；数据按「报文规则」或「数据定义」解析，"
-                    "跟 UDP 那套一样。虚拟回环不用硬件就能试。",
-                 font=TINY, wraplength=420, justify="left").pack(anchor="w", pady=(0, 7))
+        _ui_text(b, "虚拟回环不用硬件也能试。", font=TINY).pack(anchor="w", pady=(0, 6))
 
         row = tk.Frame(b, bg=PANEL)
         row.pack(fill="x", pady=(0, 5))
@@ -4230,7 +4730,7 @@ class App:
                    command=self._can_send_once).pack(side="right", padx=(0, 5))
 
         self.can_hint = tk.Label(b, text="", bg=PANEL, fg=SUBTEXT, font=TINY,
-                                 wraplength=400, justify="left", anchor="w")
+                                 wraplength=_dp(400), justify="left", anchor="w")
         self.can_hint.pack(fill="x", pady=(2, 0))
         self._refresh_can_hint()
         f.pack_forget()          # 默认 UDP 模式，CAN 的设置先藏起来
@@ -4363,7 +4863,7 @@ class App:
         _ui_text(row, "超出丢最早的", font=TINY).pack(side="right")
         self.hist_max_var.trace_add("write", lambda *a: self._apply_hist_max())
         self.cache_hint = tk.Label(b, text="", bg=PANEL, fg=SUBTEXT, font=TINY,
-                                   wraplength=400, justify="left", anchor="w")
+                                   wraplength=_dp(400), justify="left", anchor="w")
         self.cache_hint.pack(fill="x", pady=(0, 2))
         self._cache_hint_update()
 
@@ -4398,7 +4898,7 @@ class App:
         self.rec_dir_label.pack(side="left")
         ttk.Button(row, text="默认", width=5,
                    command=self._reset_rec_path).pack(side="right", padx=(4, 0))
-        ttk.Button(row, text="选…", width=4,
+        ttk.Button(row, text="选择", width=4,
                    command=self._pick_rec_path).pack(side="right")
 
         row = tk.Frame(b, bg=PANEL)
@@ -4426,12 +4926,8 @@ class App:
                 _ui_text(row, "ms", font=TINY).pack(side="left")
 
         _ui_text(b, "0 = 每帧都写；六路各管各的", font=TINY).pack(anchor="w")
-        self.rec_iv_hint = tk.Label(b, text="", bg=PANEL, fg=ACCENT2, font=TINY,
-                                    anchor="w")
-        self.rec_iv_hint.pack(fill="x", pady=(1, 3))
-        self._refresh_rec_iv_hint()
         self.rec_hint = tk.Label(b, text="", bg=PANEL, fg=SUBTEXT, font=SMALL,
-                                 wraplength=400, justify="left", height=2, anchor="w")
+                                 wraplength=_dp(400), justify="left", height=2, anchor="w")
         self.rec_hint.pack(fill="x")
 
     @staticmethod
@@ -4603,13 +5099,14 @@ class App:
         on = "、".join(CHAN_LABEL[k] for k in CHAN_KEYS
                        if self.rec_vars[k].get())
         if not on:
-            self._set_rec_hint("六路都没在记录\n")
+            self._set_rec_hint("八路都没在记录\n")
             return
         names = [os.path.basename(v[2]) for v in self._rec_files.values()]
         name = names[0] if names else "等第一帧"
         if len(name) > 21:                       # 太长就掐中间，保证不换行
             name = name[:9] + "…" + name[-11:]
-        self._set_rec_hint("记录 %s · 已写 %d 行\n文件：%s" % (on, self.rec_rows, name))
+        cnt = sum(1 for k in CHAN_KEYS if self.rec_vars[k].get())
+        self._set_rec_hint("记录 %d 路 · 已写 %d 行\n文件：%s" % (cnt, self.rec_rows, name))
 
     def _set_rec_hint(self, text):
         """改记录提示行；和上次一样就跳过"""
@@ -4969,15 +5466,12 @@ class App:
                 except Exception:
                     rate = None
             if rate:
-                parts.append("%s 约 %s" % (CHAN_LABEL[src], self._fmt_dur(n * rate)))
-            elif src in RAW_CHANS:
-                parts.append("%s 看实际来多少帧" % CHAN_SHORT[src])
-            else:
-                parts.append("%s 还没报文" % CHAN_LABEL[src])
-        self.cache_hint.configure(
-            text="每路最多存 %d 帧（六路共 %d 帧），满了丢最早的\n"
-                 "现在能存：%s"
-                 % (n, n * len(CHAN_KEYS), " · ".join(parts)))
+                parts.append("%s %s" % (CHAN_SHORT.get(src, CHAN_LABEL[src]),
+                                        self._fmt_dur(n * rate)))
+        text = "每路 %d 帧，满了丢最早的" % n
+        if parts:
+            text += "\n可存：%s" % " · ".join(parts)
+        self.cache_hint.configure(text=text)
 
     def _apply_hist_max(self, save=True):
         """把新上限套到两路已有的 deque 上：保留最新 N 帧，其余丢弃"""
@@ -5148,7 +5642,7 @@ class App:
         for _ev in ("<Shift-MouseWheel>", "<Shift-Button-4>", "<Shift-Button-5>"):
             self.stream_tree.bind(_ev, lambda e, t=self.stream_tree:
                                   self._stream_hbar_wheel(t, e), add="+")
-        self.stream_tree.tag_configure("odd", background="#1a2129")
+        self.stream_tree.tag_configure("odd", background=ZEBRA)
         self.stream_tree.bind("<Double-1>", self._on_stream_dbl)   # 双击看完整报文
         self.stream_tree.bind("<Button-3>", self._stream_menu)     # 右键复制
         self.stream_tree.bind("<Control-c>", lambda e: self._stream_copy("hex"))
@@ -5994,8 +6488,8 @@ class App:
         top.title("报文详情 · %s" % tstr)
         top.configure(bg=BG)
         top.transient(self.root)
-        top.geometry("780x600")
-        top.minsize(560, 420)
+        top.geometry("%dx%d" % (_dp(780), _dp(600)))
+        top.minsize(_dp(560), _dp(420))
 
         tk.Label(top, text="%s      %s      %d 字节" % (tstr, label, len(raw)),
                  bg=BG, fg=SUBTEXT, font=SMALL, anchor="w").pack(
@@ -6017,7 +6511,7 @@ class App:
             holder.pack(fill="both", expand=True, pady=(2, 0))
             txt = tk.Text(holder, bg=PANEL, fg=TEXT, font=MONO, bd=0, padx=8, pady=6,
                           height=height, wrap=wrap, insertbackground=TEXT,
-                          selectbackground="#243447", selectforeground=TEXT)
+                          selectbackground=SEL, selectforeground=TEXT)
             sb = ttk.Scrollbar(holder, orient="vertical", command=txt.yview)
             txt.configure(yscrollcommand=sb.set)
             sb.pack(side="right", fill="y")
@@ -6416,9 +6910,9 @@ class App:
         self.parse_hbars[id(tree)] = sbh
         tree.bind("<Configure>",
                   lambda e, tr=tree, b=sbh: self._parse_hbar_sync(tr, b), add="+")
-        tree.tag_configure("odd", background="#1a2129")
+        tree.tag_configure("odd", background=ZEBRA)
         tree.tag_configure("bad", foreground=ERR)                  # 报警超限：红字
-        tree.tag_configure("bad_odd", foreground=ERR, background="#1a2129")
+        tree.tag_configure("bad_odd", foreground=ERR, background=ZEBRA)
         tree.bind("<Button-1>", lambda e, tr=tree: self._on_parse_click(e, None, tr))
         tree.bind("<Double-1>", lambda e, tr=tree: self._on_parse_dbl(e, tr))
         tree.bind("<Button-3>", lambda e, tr=tree: self._on_parse_right(e, tr))
@@ -6526,13 +7020,17 @@ class App:
         # 一条横带：三颗按钮贴右（协议胶囊已经挪到「报文流」页了）
         brow = tk.Frame(bar, bg=PANEL)
         brow.pack(fill="x", padx=PAD, pady=(6, 6))
+        # 数据转发放最右：勾几项解析结果发给子软件 / 别的软件（跑起来按钮上挂个圆点）
+        self.fwd_btn = ttk.Button(brow, text="数据转发", width=10,
+                                  command=self._open_forward)
+        self.fwd_btn.pack(side="right", padx=(6, 0), anchor="n")
         ttk.Button(brow, text="复制数值", width=8,
                    command=self._copy_values).pack(side="right", padx=(6, 0), anchor="n")
-        ttk.Button(brow, text="从记录文件导出", width=12,
+        ttk.Button(brow, text="记录导出", width=10,
                    command=self._export_from_record).pack(side="right", padx=(6, 0), anchor="n")
-        ttk.Button(brow, text="弹出悬浮窗", width=9,
+        ttk.Button(brow, text="弹出悬浮窗", width=11,
                    command=self._open_parse_float).pack(side="right", padx=(6, 0), anchor="n")
-        ttk.Button(brow, text="删除无效数据", width=11,
+        ttk.Button(brow, text="删无效行", width=10,
                    command=self._drop_invalid_rows).pack(side="right", padx=(6, 0), anchor="n")
         # 左边留一句「已删除 N 项 · 点此恢复」：删错了能一键找回来（没删时是空白的）
         self.parse_restore_lbl = tk.Label(brow, text="", bg=PANEL, fg=ACCENT, font=SMALL,
@@ -6578,8 +7076,8 @@ class App:
         self._style_toplevel(top)
         top.title("解析结果")
         top.configure(bg=BG)
-        top.geometry("620x420")
-        top.minsize(460, 240)
+        top.geometry("%dx%d" % (_dp(620), _dp(420)))
+        top.minsize(_dp(460), _dp(240))
         # 不设 transient：它是独立顶层窗口，主界面最小化不会把它一起收走
 
         hdr = tk.Frame(top, bg=PANEL)
@@ -6914,7 +7412,7 @@ class App:
         self._style_toplevel(top)
         top.title("修改数据名称" if is_name else "修改单位")
         top.configure(bg=BG)
-        top.geometry("440x212")
+        top.geometry("%dx%d" % (_dp(440), _dp(212)))
         top.resizable(False, False)
         if not hidden:
             try:
@@ -6932,7 +7430,7 @@ class App:
                            "报文规则和数据定义本身不动。" if is_name else
                            "只改显示单位：解析结果、悬浮窗、曲线标题、记录文件表头跟着换；"
                            "报文字段、数据定义里的原单位不动。清空＝恢复默认单位。"),
-                 bg=BG, fg=SUBTEXT, font=TINY, justify="left", wraplength=406,
+                 bg=BG, fg=SUBTEXT, font=TINY, justify="left", wraplength=_dp(406),
                  anchor="w").pack(fill="x", padx=14)
 
         bar = tk.Frame(top, bg=BG)
@@ -7162,8 +7660,15 @@ class App:
         ch["names"] = names
         ch["units"] = units
         ch["rowtitle"] = titles
-        ch["vals"] = [old_vals[i] if i < len(old_vals) else "—" for i in range(n)]
-        ch["rowts"] = [old_ts[i] if i < len(old_ts) else 0.0 for i in range(n)]
+        if len(old_vals) == n and len(old_ts) == n:
+            # 只是改名 / 改单位：行还是那几行，数值留着别闪
+            ch["vals"] = list(old_vals)
+            ch["rowts"] = list(old_ts)
+        else:
+            # 行数变了＝换了另一套数据项（换报文表 / 改配置）：老值跟新名字对不上，
+            # 一律回「—」，等下一帧（或下一次轮询）再填，别让 C0 底下挂着上一套的读数
+            ch["vals"] = ["—"] * n
+            ch["rowts"] = [0.0] * n
         self._rebuild_view()
 
     def _apply_values(self, src, vals):
@@ -7221,6 +7726,108 @@ class App:
             self._clock_job = self.root.after(500, self._tick_clock)
         except Exception:
             self._clock_job = None
+
+    # ---------- GPS 校时：NMEA 里带 UTC 日期+时间就自动对系统时钟 ----------
+    def _paint_gps_btn(self):
+        """顶栏那个小按钮的文字/颜色跟着状态走"""
+        btn = getattr(self, "gps_btn", None)
+        if btn is None:
+            return
+        on = bool(getattr(self, "gps_clock_on", True))
+        st = getattr(self, "_gps_state", "idle" if on else "off")
+        if not on:
+            txt, fg = " GPS 校时 关 ", SUBTEXT
+        elif st == "ok":
+            txt, fg = " GPS 校时 已同步 ", PAL["ok"]
+        elif st == "admin":
+            txt, fg = " GPS 校时 需管理员 ", WARN
+        elif st == "err":
+            txt, fg = " GPS 校时 失败 ", ERR
+        else:
+            txt, fg = " GPS 校时 开 ", SUBTEXT
+        try:
+            btn.configure(text=txt, fg=fg)
+        except Exception:
+            pass
+
+    def _toggle_gps_clock(self):
+        """点顶栏按钮：开 / 关 自动校时（关掉不动系统时间，只停止校时）"""
+        self.gps_clock_on = not bool(getattr(self, "gps_clock_on", True))
+        self._gps_state = "idle" if self.gps_clock_on else "off"
+        self._paint_gps_btn()
+        self._save_config()
+        if self.gps_clock_on:
+            self._gps_try_at = 0.0
+            self._gps_apply_clock(force=True)
+
+    def _gps_clock_from(self, data):
+        """收到一帧 NMEA：记下里面的 UTC 日期 / 时间，凑齐了就校时
+
+        日期一般只在 RMC / ZDA 里出现、时间每秒都有，所以日期和时间分开记，
+        后到的补上前缺的那个再动手。
+        """
+        try:
+            got = up.nmea_utc(data)
+        except Exception:
+            return
+        if not got:
+            return
+        p = getattr(self, "_gps_parts", None)
+        if p is None:
+            p = self._gps_parts = {"date": None, "time": None, "at": 0.0}
+        if got.get("date"):
+            p["date"] = got["date"]
+        if got.get("time"):
+            p["time"] = got["time"]
+        if p["date"] and p["time"]:
+            p["at"] = time.time()
+            self._gps_apply_clock()
+
+    def _gps_apply_clock(self, force=False):
+        """按最近收到的 UTC 日期+时间改本机时间（UTC → 本地时区；限流 20 秒一次）"""
+        if not bool(getattr(self, "gps_clock_on", True)):
+            self._gps_state = "off"
+            self._paint_gps_btn()
+            return
+        p = getattr(self, "_gps_parts", None) or {}
+        if not (p.get("date") and p.get("time")):
+            self._gps_state = "idle"
+            self._paint_gps_btn()
+            return
+        if time.time() - float(p.get("at") or 0) > 600:      # 十分钟没新数据：别拿旧值乱改
+            return
+        if not force and time.time() - float(getattr(self, "_gps_try_at", 0) or 0) < 20:
+            return
+        self._gps_try_at = time.time()
+        import datetime as _dt
+        y, mo, d = p["date"]
+        h, mi, sec = p["time"]
+        whole = int(sec)
+        try:
+            utc = _dt.datetime(y, mo, d, h, mi, whole,
+                               int(round((sec - whole) * 1000000)) % 1000000)
+        except Exception:
+            self._gps_state = "err"
+            self._paint_gps_btn()
+            return
+        try:
+            off = _dt.datetime.now().astimezone().utcoffset() or _dt.timedelta(0)
+        except Exception:
+            off = _dt.timedelta(0)
+        target = utc + off                      # NMEA 给的是 UTC，系统时间要本地时
+        diff = (target - _dt.datetime.now()).total_seconds()
+        if abs(diff) < 1.0:                     # 已经准了：只更新状态，不去改系统时间
+            self._gps_state = "ok"
+            self._paint_gps_btn()
+            return
+        ok, err = _set_system_time(target)
+        if ok:
+            self._gps_state = "ok"
+        elif err in (1314, 1300):
+            self._gps_state = "admin"
+        else:
+            self._gps_state = "err"
+        self._paint_gps_btn()
 
     # ---------- 整表镜像悬浮窗（报文流 / 报警）：主表怎么跳，悬浮窗就怎么跳 ----------
     def _panel_slot(self, parent, key, **pack_kw):
@@ -7390,7 +7997,7 @@ class App:
         def _below(foot):
             self._def_editor_build(foot, tight=True)
             lbl = tk.Label(foot, text=self.def_hint.cget("text"), bg=BG, fg=SUBTEXT,
-                           font=SMALL, wraplength=800, justify="left")
+                           font=SMALL, wraplength=_dp(800), justify="left")
             lbl.pack(anchor="w", padx=8, pady=(0, 6))
             box["hint"] = lbl
 
@@ -7436,8 +8043,8 @@ class App:
         self._style_toplevel(top)
         top.title("报文流")
         top.configure(bg=BG)
-        top.geometry("820x470")
-        top.minsize(520, 260)
+        top.geometry("%dx%d" % (_dp(820), _dp(470)))
+        top.minsize(_dp(520), _dp(260))
         try:
             top.iconbitmap(default=self._asset(ICON_NAME))
         except Exception:
@@ -7480,7 +8087,7 @@ class App:
         for _ev in ("<Shift-MouseWheel>", "<Shift-Button-4>", "<Shift-Button-5>"):
             tree.bind(_ev, lambda e, t=tree: self._stream_hbar_wheel(t, e), add="+")
         tree.bind("<Double-1>", lambda e: self._on_stream_dbl(e, tree))
-        tree.tag_configure("odd", background="#1a2129")
+        tree.tag_configure("odd", background=ZEBRA)
         tree.bind("<Button-3>", lambda e: self._stream_menu(e, tree))
         tree.bind("<Control-c>", lambda e: self._stream_copy("hex", tree))
         tree.bind("<Control-C>", lambda e: self._stream_copy("hex", tree))
@@ -7614,8 +8221,8 @@ class App:
         self._style_toplevel(top)
         top.title("网络工具")
         top.configure(bg=BG)
-        top.geometry("680x580")
-        top.minsize(560, 460)
+        top.geometry("%dx%d" % (_dp(680), _dp(580)))
+        top.minsize(_dp(560), _dp(460))
         try:
             top.iconbitmap(default=self._asset(ICON_NAME))
         except Exception:
@@ -7684,7 +8291,7 @@ class App:
         tree.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         tree.pack(side="left", fill="both", expand=True)
-        tree.tag_configure("odd", background="#1a2129")
+        tree.tag_configure("odd", background=ZEBRA)
         self._scan_tree = tree
         # 复制：右键菜单 / 双击一行 / Ctrl+C
         tree.bind("<Button-3>", self._scan_menu)
@@ -7709,6 +8316,503 @@ class App:
                 f["win"].destroy()
             except Exception:
                 pass
+
+    # ============ 数据转发：勾几项解析结果，按周期 UDP / TCP 发出去 ============
+    FWD_TARGET_KEY = {v: k for k, v in FWD_TARGETS}
+
+    def _fwd_state(self):
+        """转发状态（配置里那一份）：缺键补齐、勾选项洗一遍，配置写坏了也不炸"""
+        st = getattr(self, "fwd_cfg", None)
+        if not isinstance(st, dict):
+            st = dict(FWD_DEF, items=[])
+            self.fwd_cfg = st
+        for k, v in FWD_DEF.items():
+            if k not in st:
+                st[k] = list(v) if isinstance(v, list) else v
+        items = []
+        for it in (st.get("items") or []):
+            if isinstance(it, dict) and it.get("src") and it.get("name"):
+                items.append({"src": str(it["src"]), "name": str(it["name"])})
+        st["items"] = items
+        if st.get("target") not in FWD_TARGET_LABEL:
+            st["target"] = "sub"
+        st["proto"] = "TCP" if str(st.get("proto")) == "TCP" else "UDP"
+        return st
+
+    def _fwd_pairs(self):
+        """按勾选顺序取「名称 + 当前值」：名称对不上（被删掉 / 改了名）就跳过"""
+        out = []
+        for it in list(self._fwd_state().get("items") or []):
+            ch = self.chans.get(it["src"])
+            if not ch:
+                continue
+            idx = -1
+            for i, nm in enumerate(ch["names"]):
+                if nm == it["name"]:
+                    idx = i
+                    break
+            if idx < 0:
+                continue
+            vals = ch["vals"]
+            out.append((it["name"], vals[idx] if idx < len(vals) else "—"))
+        return out
+
+    def _fwd_running(self):
+        th = getattr(self, "fwd_thread", None)
+        return bool(th and th.is_alive())
+
+    def _fwd_sync_button(self):
+        """解析结果页那颗按钮跟着运行状态走：跑起来就挂个圆点，不用点进去看"""
+        b = getattr(self, "fwd_btn", None)
+        if b is None:
+            return
+        try:
+            b.configure(text="数据转发 ●" if self._fwd_running() else "数据转发")
+        except Exception:
+            pass
+
+    def _fwd_win_ok(self):
+        w = getattr(self, "fwd_win", None)
+        if not w:
+            return None
+        try:
+            if not w["win"].winfo_exists():
+                self.fwd_win = None
+                return None
+        except Exception:
+            self.fwd_win = None
+            return None
+        return w
+
+    def _open_forward(self):
+        """「数据转发」窗：选目标 / 方式 / 周期 + 勾数据项"""
+        w = self._fwd_win_ok()
+        if w:
+            try:
+                w["win"].deiconify()
+                w["win"].lift()
+                w["win"].focus_force()
+            except Exception:
+                pass
+            self._fwd_refresh()
+            return
+
+        st = self._fwd_state()
+        top = tk.Toplevel(self.root)
+        top.withdraw()
+        self._style_toplevel(top)
+        top.title("数据转发")
+        top.configure(bg=BG)
+        top.geometry("%dx%d" % (_dp(780), _dp(690)))
+        top.minsize(_dp(660), _dp(520))
+        try:
+            top.iconbitmap(default=self._asset(ICON_NAME))
+        except Exception:
+            pass
+
+        # ---- 底部「开始 / 停止」先占住：窗口再矮也不会被挤出去 ----
+        foot = tk.Frame(top, bg=PANEL)
+        foot.pack(side="bottom", fill="x", padx=9, pady=(0, 9))
+        frow = tk.Frame(foot, bg=PANEL)
+        frow.pack(fill="x", padx=10, pady=9)
+        status = tk.Label(frow, text="未开始", bg=PANEL, fg=SUBTEXT, font=SMALL,
+                          anchor="w", justify="left")
+        status.pack(side="left", padx=(0, 8))
+        start_btn = ttk.Button(frow, text="开始转发", width=10, style="Accent.TButton")
+        start_btn.pack(side="right", padx=(6, 0))
+        stop_btn = ttk.Button(frow, text="停止", width=6, command=self._fwd_stop)
+        stop_btn.pack(side="right", padx=(6, 0))
+        ttk.Button(frow, text="预览", width=6,
+                   command=lambda: self._fwd_preview(top)).pack(side="right")
+
+        # ---- 顶部说明 ----
+        head = tk.Frame(top, bg=PANEL)
+        head.pack(side="top", fill="x", padx=9, pady=(9, 0))
+        tk.Label(head, text="把解析结果勾几项，按周期发给别的机器", bg=PANEL, fg=TEXT,
+                 font=TITLE_FONT).pack(anchor="w", padx=10, pady=(9, 2))
+        hint = tk.Label(head, text="", bg=PANEL, fg=SUBTEXT, font=TINY,
+                        justify="left", anchor="w")
+        hint.pack(fill="x", padx=10, pady=(0, 9))
+        head.bind("<Configure>",
+                  lambda e: hint.configure(wraplength=max(200, e.width - 24)))
+
+        # ---- 发送参数：两行 ----
+        c1 = tk.Frame(top, bg=PANEL)
+        c1.pack(side="top", fill="x", padx=9, pady=(9, 0))
+        r1 = tk.Frame(c1, bg=PANEL)
+        r1.pack(fill="x", padx=10, pady=(9, 2))
+        tk.Label(r1, text="发给", bg=PANEL, fg=SUBTEXT, font=SMALL).pack(side="left")
+        tgt_var = tk.StringVar(value=FWD_TARGET_LABEL.get(st.get("target"), "子软件"))
+        tgt_box = ttk.Combobox(r1, textvariable=tgt_var, width=10, state="readonly",
+                               values=[v for _, v in FWD_TARGETS], font=SMALL)
+        tgt_box.pack(side="left", padx=(8, 16))
+        tk.Label(r1, text="方式", bg=PANEL, fg=SUBTEXT, font=SMALL).pack(side="left")
+        proto_var = tk.StringVar(value="TCP" if st.get("proto") == "TCP" else "UDP")
+        proto_box = ttk.Combobox(r1, textvariable=proto_var, width=6, state="readonly",
+                                 values=list(FWD_PROTOS), font=SMALL)
+        proto_box.pack(side="left", padx=(8, 16))
+        tk.Label(r1, text="IP", bg=PANEL, fg=SUBTEXT, font=SMALL).pack(side="left")
+        ip_var = tk.StringVar(value=str(st.get("ip") or "127.0.0.1"))
+        ttk.Entry(r1, textvariable=ip_var, width=IP_COLS,
+                  font=("Consolas", 10)).pack(side="left", padx=(8, 16))
+        r2 = tk.Frame(c1, bg=PANEL)
+        r2.pack(fill="x", padx=10, pady=(2, 9))
+        tk.Label(r2, text="端口", bg=PANEL, fg=SUBTEXT, font=SMALL).pack(side="left")
+        port_var = tk.StringVar(value=str(st.get("port") or "6100"))
+        ttk.Entry(r2, textvariable=port_var, width=8,
+                  font=("Consolas", 10)).pack(side="left", padx=(8, 16))
+        tk.Label(r2, text="周期", bg=PANEL, fg=SUBTEXT, font=SMALL).pack(side="left")
+        ms_var = tk.StringVar(value=str(st.get("ms") or "500"))
+        ttk.Entry(r2, textvariable=ms_var, width=7,
+                  font=("Consolas", 10)).pack(side="left", padx=(8, 4))
+        tk.Label(r2, text="ms", bg=PANEL, fg=SUBTEXT, font=TINY).pack(side="left")
+        cnt = tk.Label(r2, text="", bg=PANEL, fg=ACCENT, font=SMALL)
+        cnt.pack(side="right")
+
+        # ---- 勾选表 ----
+        body = tk.Frame(top, bg=PANEL)
+        body.pack(side="top", fill="both", expand=True, padx=9, pady=9)
+        brow = tk.Frame(body, bg=PANEL)
+        brow.pack(fill="x", padx=10, pady=(9, 4))
+        tk.Label(brow, text="要发出去的数据", bg=PANEL, fg=TEXT,
+                 font=TITLE_FONT).pack(side="left")
+        ttk.Button(brow, text="刷新", width=6,
+                   command=self._fwd_refresh).pack(side="right")
+        ttk.Button(brow, text="全不选", width=7,
+                   command=lambda: self._fwd_pick_all(False)).pack(side="right",
+                                                                    padx=(6, 0))
+        ttk.Button(brow, text="全选", width=6,
+                   command=lambda: self._fwd_pick_all(True)).pack(side="right",
+                                                                  padx=(6, 0))
+
+        holder = tk.Frame(body, bg=BG)
+        holder.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+        tree = ttk.Treeview(holder, columns=("pick", "proto", "name", "value", "unit"),
+                            show="headings", height=10, selectmode="browse")
+        for cid, txt, wd, anc in (("pick", "选", 36, "center"),
+                                  ("proto", "协议", 150, "w"),
+                                  ("name", "数据名称", 200, "w"),
+                                  ("value", "当前值", 150, "e"),
+                                  ("unit", "单位", 70, "w")):
+            tree.heading(cid, text=txt, anchor=anc)
+            tree.column(cid, width=wd, anchor=anc, stretch=(cid in ("name", "value")))
+        sb = ttk.Scrollbar(holder, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
+        tree.tag_configure("odd", background=ZEBRA)
+        empty = _ui_empty(holder, "还没有解析数据：先让上面几页连上、出值")
+        tree.bind("<Button-1>", self._fwd_click)
+        tree.bind("<Double-1>", lambda e: self._fwd_click(e, force=True))
+
+        self.fwd_win = {"win": top, "tree": tree, "empty": empty, "rows": [],
+                        "status": status, "count": cnt, "hint": hint,
+                        "tgt_var": tgt_var, "proto_var": proto_var,
+                        "ip_var": ip_var, "port_var": port_var, "ms_var": ms_var,
+                        "start": start_btn, "job": None}
+
+        def _hint_of(*_a):
+            sub = tgt_var.get() == FWD_TARGET_LABEL["sub"]
+            hint.configure(text=(
+                "子软件：每行「名称=值」，每行末尾加回车 —— 名称就是子软件里显示的那一项。"
+                if sub else
+                "其他软件：只发数值，逗号隔开，末尾加回车（例：12.3,45,0.8 + 回车）。"))
+        tgt_box.bind("<<ComboboxSelected>>", lambda e: (self._fwd_save_ui(), _hint_of()))
+        proto_box.bind("<<ComboboxSelected>>", lambda e: self._fwd_save_ui())
+        tgt_var.trace_add("write", _hint_of)      # 程序里改（读配置 / 预览前）也要跟着换
+        _hint_of()
+
+        start_btn.configure(command=lambda: self._fwd_start())
+        top.protocol("WM_DELETE_WINDOW", self._fwd_close)
+        self._fwd_refresh()
+        self._top_show(top)
+        self._fwd_live()
+
+    def _fwd_close(self):
+        """关窗只是收掉界面：正在发的话后台照发（工具条那颗按钮上看得到）"""
+        w = self._fwd_win_ok()
+        self._fwd_save_ui()
+        self.fwd_win = None
+        if not w:
+            return
+        try:
+            if w.get("job"):
+                self.root.after_cancel(w["job"])
+        except Exception:
+            pass
+        try:
+            w["win"].destroy()
+        except Exception:
+            pass
+
+    def _fwd_save_ui(self):
+        """把界面上的参数抄进状态（勾选以外的一切）"""
+        w = self._fwd_win_ok()
+        if not w:
+            return
+        st = self._fwd_state()
+        st["target"] = self.FWD_TARGET_KEY.get(w["tgt_var"].get(), st.get("target", "sub"))
+        st["proto"] = "TCP" if w["proto_var"].get() == "TCP" else "UDP"
+        st["ip"] = (w["ip_var"].get() or "").strip()
+        st["port"] = (w["port_var"].get() or "").strip()
+        st["ms"] = (w["ms_var"].get() or "").strip()
+        self._save_config()
+
+    def _fwd_refresh(self):
+        """按当前解析结果重建勾选表（勾过的项保持勾着）"""
+        w = self._fwd_win_ok()
+        if not w:
+            return
+        tree = w["tree"]
+        picked = {(it["src"], it["name"]) for it in self._fwd_state()["items"]}
+        tree.delete(*tree.get_children())
+        w["rows"] = []
+        for it in list(getattr(self, "view", []) or []):
+            ch = self.chans.get(it["src"])
+            if not ch:
+                continue
+            v = ch["vals"][it["i"]] if it["i"] < len(ch["vals"]) else "—"
+            key = (it["src"], it["name"])
+            iid = tree.insert("", "end",
+                              values=("☑" if key in picked else "☐",
+                                      self._chan_title(it["src"]), it["name"], v,
+                                      it["unit"]),
+                              tags=("odd",) if len(w["rows"]) % 2 else ())
+            w["rows"].append({"iid": iid, "src": it["src"], "name": it["name"]})
+        _ui_empty_sync(tree, w["empty"])
+        w["count"].configure(text="已勾 %d 项" % len(picked))
+        # 协议列按最长标题自适应：高 DPI 下写死像素会把「Serial Port」截成半截
+        try:
+            import tkinter.font as tkfont
+            fnt = ttk.Style().lookup("Treeview", "font") or "TkDefaultFont"
+            f = tkfont.Font(font=fnt)
+            titles = [self._chan_title(r["src"]) for r in w["rows"]] or ["协议"]
+            pw = max(f.measure(t) for t in titles) + 26
+            tree.column("proto", width=max(90, min(260, pw)))
+        except Exception:
+            pass
+
+    def _fwd_click(self, event, force=False):
+        """点「选」这一列（或双击任意一列）＝勾上 / 取消"""
+        w = self._fwd_win_ok()
+        if not w:
+            return
+        tree = w["tree"]
+        try:
+            iid = tree.identify_row(event.y)
+            col = tree.identify_column(event.x)
+        except Exception:
+            return
+        if not iid:
+            return
+        if not force and col != "#1":
+            return
+        st = self._fwd_state()
+        rec = None
+        for r in w["rows"]:
+            if r["iid"] == iid:
+                rec = r
+                break
+        if not rec:
+            return
+        key = (rec["src"], rec["name"])
+        items = [it for it in st["items"] if (it["src"], it["name"]) != key]
+        was = len(items) != len(st["items"])        # 过滤掉了一项＝原来就勾着
+        if was:
+            st["items"] = items                     # 再点一次＝取消
+        else:
+            items.append({"src": rec["src"], "name": rec["name"]})
+            st["items"] = items
+        try:
+            cur = list(tree.item(iid, "values"))
+            tree.item(iid, values=(("☐" if was else "☑"), cur[1], cur[2], cur[3],
+                                   cur[4]))
+        except Exception:
+            pass
+        w["count"].configure(text="已勾 %d 项" % len(st["items"]))
+        self._save_config()
+
+    def _fwd_pick_all(self, on):
+        w = self._fwd_win_ok()
+        if not w:
+            return
+        st = self._fwd_state()
+        st["items"] = ([{"src": r["src"], "name": r["name"]} for r in w["rows"]]
+                       if on else [])
+        for r in w["rows"]:
+            try:
+                cur = list(w["tree"].item(r["iid"], "values"))
+                w["tree"].item(r["iid"],
+                               values=(("☑" if on else "☐"), cur[1], cur[2], cur[3], cur[4]))
+            except Exception:
+                pass
+        w["count"].configure(text="已勾 %d 项" % len(st["items"]))
+        self._save_config()
+
+    def _fwd_live(self):
+        """窗口开着时每 0.4 秒刷一次：当前值列 + 状态行（线程那边只改数字，界面全在主线程动）"""
+        w = self._fwd_win_ok()
+        if not w:
+            return
+        try:
+            st = self._fwd_state()
+            for r in list(w.get("rows") or []):
+                ch = self.chans.get(r["src"])
+                if not ch or not w["tree"].exists(r["iid"]):
+                    continue
+                v = "—"
+                for i, nm in enumerate(ch["names"]):
+                    if nm == r["name"]:
+                        v = ch["vals"][i] if i < len(ch["vals"]) else "—"
+                        break
+                cur = list(w["tree"].item(r["iid"], "values"))
+                if len(cur) >= 5 and cur[3] != v:
+                    w["tree"].item(r["iid"], values=(cur[0], cur[1], cur[2], v, cur[4]))
+            run = self._fwd_running()
+            s = st.get("stat") or {}
+            if run:
+                txt = "发送中 · %s · %s:%s · 每 %s ms · 已发 %d 帧 · 最近 %s" % (
+                    FWD_TARGET_LABEL.get(st.get("target"), ""), st.get("ip"),
+                    st.get("port"), st.get("ms"), s.get("sent", 0),
+                    s.get("last") or "—")
+                if s.get("err"):
+                    txt += " · 连不上：" + str(s.get("err"))[:50]
+                w["status"].configure(text=txt, fg=ERR if s.get("err") else ACCENT)
+            else:
+                w["status"].configure(
+                    text="未开始 · 已勾 %d 项" % len(st.get("items") or []), fg=SUBTEXT)
+            w["job"] = self.root.after(400, self._fwd_live)
+        except Exception:
+            pass
+
+    def _fwd_preview(self, host=None):
+        """预览这一拍会发出去的原文（末尾的回车换行单独说明，不塞乱码占位符）"""
+        st = self._fwd_state()
+        pairs = self._fwd_pairs()
+        data = fwd_payload(st.get("target"), pairs)
+        if not data:
+            self._warn_box("数据转发", "还没有可发的数据：先勾几项，等解析结果里出值。",
+                           parent=host)
+            return
+        txt = data.decode("utf-8", "replace")
+        lines = txt.split("\r\n")
+        if lines and lines[-1] == "":
+            lines = lines[:-1]
+        more = ""
+        if len(lines) > 12:
+            more = "\n…（共 %d 行）" % len(lines)
+            lines = lines[:12]
+        body = "\n".join(lines) + more
+        if st.get("target") == "sub":
+            tail = "\n（每行结尾都带 CRLF 回车换行）"
+        else:
+            tail = "\n（一整行数值，逗号隔开，结尾 CRLF 回车换行）"
+        self._warn_box("预览 · %s" % FWD_TARGET_LABEL.get(st.get("target"), ""),
+                       body + tail, parent=host)
+
+    def _fwd_start(self, silent=False):
+        """开始转发：校验参数 → 起一条发送线程（UDP 直接发，TCP 断了每拍自动重连）"""
+        w = self._fwd_win_ok()
+        st = self._fwd_state()
+        if w:
+            self._fwd_save_ui()          # 界面上的参数先抄进状态
+        ip = str(st.get("ip") or "").strip()
+        port = str(st.get("port") or "").strip()
+        ms = str(st.get("ms") or "").strip()
+        err = ""
+        parts = ip.split(".")
+        if len(parts) != 4 or not all(p.isdigit() and 0 <= int(p) <= 255 for p in parts):
+            err = "IP 要按 xxx.xxx.xxx.xxx 填（现在是「%s」）" % ip
+        elif not port.isdigit() or not (0 < int(port) < 65536):
+            err = "端口要填 1~65535（现在是「%s」）" % port
+        elif not ms.isdigit() or not (50 <= int(ms) <= 3600000):
+            err = "周期要填 50~3600000 毫秒（现在是「%s」）" % ms
+        elif not st.get("items"):
+            err = "先在下面勾几项要发的数据"
+        if err:
+            if silent:
+                return False
+            self._warn_box("数据转发", err, parent=w["win"] if w else None)
+            return False
+        if self._fwd_running():
+            self._fwd_stop()
+        st["on"] = True
+        st["stat"] = {"sent": 0, "err": "", "last": ""}
+        st["stop"] = threading.Event()
+        self.fwd_thread = threading.Thread(target=self._fwd_loop, daemon=True)
+        self.fwd_thread.start()
+        self._fwd_sync_button()
+        self._save_config()
+        return True
+
+    def _fwd_stop(self, save=True):
+        st = self._fwd_state()
+        ev = st.get("stop")
+        if ev is not None:
+            ev.set()
+        th = getattr(self, "fwd_thread", None)
+        if th and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=1.5)
+        self.fwd_thread = None
+        st["on"] = False
+        self._fwd_sync_button()
+        if save:
+            self._save_config()
+        return True
+
+    def _fwd_loop(self):
+        """发送线程：按周期拼一帧发一帧；TCP 断开就丢掉 socket，下一拍自己重连"""
+        st = self._fwd_state()
+        stop = st.get("stop")
+        proto = "TCP" if st.get("proto") == "TCP" else "UDP"
+        try:
+            ip = str(st.get("ip"))
+            port = int(st.get("port") or 0)
+            gap = max(0.05, int(st.get("ms") or 500) / 1000.0)
+        except Exception:
+            return
+        sock = None
+        while stop is not None and not stop.is_set():
+            t0 = time.monotonic()
+            data = None
+            try:
+                if proto == "TCP":
+                    if sock is None:
+                        sock = socket.create_connection((ip, port), timeout=2.0)
+                        sock.settimeout(2.0)
+                    data = fwd_payload(st.get("target"), self._fwd_pairs())
+                    if data:
+                        sock.sendall(data)
+                else:
+                    if sock is None:
+                        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    data = fwd_payload(st.get("target"), self._fwd_pairs())
+                    if data:
+                        sock.sendto(data, (ip, port))
+                if data:
+                    s = st.get("stat") or {}
+                    s["sent"] = int(s.get("sent", 0)) + 1
+                    s["last"] = time.strftime("%H:%M:%S")
+                    s["err"] = ""
+                    st["stat"] = s
+            except Exception as e:
+                s = st.get("stat") or {}
+                s["err"] = str(e) or e.__class__.__name__
+                st["stat"] = s
+                try:
+                    if sock is not None:
+                        sock.close()
+                except Exception:
+                    pass
+                sock = None
+            rest = gap - (time.monotonic() - t0)
+            if rest > 0 and stop is not None:
+                stop.wait(rest)          # 用 Event.wait 当 sleep：点停止立刻醒来
+        try:
+            if sock is not None:
+                sock.close()
+        except Exception:
+            pass
 
     # ============ 进制转换：进制互转 / 十六进制↔浮点 / 进制↔ASCII ============
     CONV_BASE = {"十进制": 10, "十六进制": 16, "二进制": 2, "八进制": 8}
@@ -7784,7 +8888,7 @@ class App:
         self._style_toplevel(top)
         top.title("进制转换")
         top.configure(bg=BG)
-        top.minsize(600, 0)
+        top.minsize(_dp(600), _dp(0))
         top.resizable(True, False)
         try:
             top.iconbitmap(default=self._asset(ICON_NAME))
@@ -8109,9 +9213,9 @@ class App:
         tree.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         tree.pack(side="left", fill="both", expand=True)
-        tree.tag_configure("odd", background="#1a2129")
+        tree.tag_configure("odd", background=ZEBRA)
         tree.tag_configure("bad", foreground=ERR)
-        tree.tag_configure("bad_odd", foreground=ERR, background="#1a2129")
+        tree.tag_configure("bad_odd", foreground=ERR, background=ZEBRA)
         tree.bind("<Double-1>", lambda e: self._alarm_edit_selected())
         self.alarm_tree = tree
         self.alarm_empty = _ui_empty(holder, "还没有报警项：点「添加」选数据项，填下限 / 上限")
@@ -8449,7 +9553,7 @@ class App:
                                              padx=(10, 0))
 
         msg = tk.Label(pad, text="", bg=PANEL, fg=ERR, font=TINY, anchor="w",
-                       wraplength=300, justify="left")
+                       wraplength=_dp(300), justify="left")
         msg.grid(row=4, column=0, columnspan=4, sticky="w", pady=(6, 0))
         if not labels:      # 这一页还没数据项：下拉就是空的，只在框里提一句，不弹窗
             msg.configure(text="这一页还没有数据项，先收报文 / 轮询", fg=SUBTEXT)
@@ -8518,7 +9622,7 @@ class App:
                    command=self._defs_float).pack(side="right")
         self.def_intro = tk.Label(
             defbar, text="起始字节从数据域开头算；长度 0 = 到末尾；刷新 ms 0 = 跟整表",
-            bg=BG, fg=SUBTEXT, font=SMALL, wraplength=620, justify="left")
+            bg=BG, fg=SUBTEXT, font=SMALL, wraplength=_dp(620), justify="left")
         self.def_intro.pack(side="left")
 
         holder = self._panel_slot(tab, "defs", fill="both", expand=True, padx=8)
@@ -8552,7 +9656,7 @@ class App:
         self._def_editor_build(tab)
 
         self.def_hint = tk.Label(tab, text="", bg=BG, fg=SUBTEXT, font=SMALL,
-                                 wraplength=740, justify="left")
+                                 wraplength=_dp(740), justify="left")
         self.def_hint.pack(anchor="w", padx=8, pady=(0, 8))
 
     def _def_editor_build(self, parent, tight=False):
@@ -8658,6 +9762,14 @@ class App:
                 continue
             try:
                 b.state(["!disabled"] if ok else ["disabled"])
+            except Exception:
+                pass
+        # 按钮跟着状态换字：选中那块已经弹在外面了，这颗按钮就是「收回」
+        b = getattr(self, "dash_btn_float", None)
+        if b is not None:
+            fl = self._dash_float_of(self.dash_items[self._dash_sel]) if sel else None
+            try:
+                b.configure(text="收回" if fl else "悬浮选中")
             except Exception:
                 pass
 
@@ -8768,6 +9880,7 @@ class App:
         except Exception:
             yv = (0.0, 1.0)
         c.delete("all")
+        self._dash_pic_used = set()          # 抗锯齿贴图的「这一轮用到过」清单，超量时按它清理
         edits = getattr(self, "_dash_edits", None)
         if edits is not None:
             live = getattr(self, "_dash_edit_live", None)
@@ -8775,7 +9888,11 @@ class App:
                 live[id(c)] = set()       # 本轮的输入框清单，重画前清空
         w = max(c.winfo_width(), 40)
         cols = max(1, (w - DASH_GAP) // (DASH_W + DASH_GAP))
-        # 姿态模型要看清 3D 得占大点：宽屏时 2×2 格，窄屏 1×2 格；其余仪表都是 1 格
+        # 卡片跟着可用宽度伸展（最多 DASH_MAX_W），整排水平居中：
+        # 宽屏上不再是一排小卡挤在左边、右边空一大片；窄屏退回 DASH_W 不挤压内容
+        cw = min(DASH_MAX_W, max(DASH_W, (w - (cols + 1) * DASH_GAP) // cols))
+        row_w = cols * cw + (cols - 1) * DASH_GAP
+        x0 = max(DASH_GAP, (w - row_w) // 2)
         boxes = []
         used = set()
         bottom = 0
@@ -8794,9 +9911,9 @@ class App:
                     break
             row, col, cells = pos or (0, 0, [(0, 0)])
             used.update(cells)
-            x = DASH_GAP + col * (DASH_W + DASH_GAP)
+            x = x0 + col * (cw + DASH_GAP)
             y = DASH_GAP + row * (DASH_H + DASH_GAP)
-            tw = sc * DASH_W + (sc - 1) * DASH_GAP
+            tw = sc * cw + (sc - 1) * DASH_GAP
             th = sr * DASH_H + (sr - 1) * DASH_GAP
             boxes.append((x, y, tw, th, i))
             self._dash_tile(c, x, y, it, i == self._dash_sel, tw, th)
@@ -8817,9 +9934,7 @@ class App:
 
     @staticmethod
     def _dash_span(it, cols):
-        """这块仪表占几格：姿态模型的 3D 飞机要看清，横竖都占 2 格；其余都是 1 格"""
-        if it.get("kind") == "attitude" and cols >= 2:
-            return (2, 2) if cols >= 3 else (1, 2)
+        """这块仪表占几格：全是 1 格（姿态模型也不再单独占 2×2，跟别的表一样大）"""
         return (1, 1)
 
     def _dash_hint(self):
@@ -8830,34 +9945,94 @@ class App:
             return
         self.dash_hint.configure(text="共 %d 块" % len(self.dash_items))
 
-    def _dash_tile(self, c, x, y, it, sel, w=None, h=None):
+    def _dash_tile(self, c, x, y, it, sel, w=None, h=None, room=0, frame=True):
         w = w or DASH_W
         h = h or DASH_H
-        c.create_rectangle(x, y, x + w, y + h, fill=PANEL2,
-                           outline=ACCENT if sel else BORDER, width=2 if sel else 1)
+        # Web 风格卡片：实底圆角 + 1px 描边；选中换成 2px 主色描边（不再有渐变/投影）
+        # 圆角走 Pillow 抗锯齿，不然高分屏上描边一圈台阶（就是之前的「毛刺」）。
+        # frame=False：弹出的悬浮窗自己就是容器，不再套一层卡片外框（窗口背景即底色）。
+        if frame:
+            if not self._dash_card_bg(c, x, y, w, h, 14, DASH_CARD,
+                                      DASH_ACC if sel else BORDER, 2 if sel else 1):
+                self._dash_rrect(c, x + 0.5, y + 0.5, x + w - 0.5, y + h - 0.5, 14,
+                                 fill=DASH_CARD, outline=DASH_ACC if sel else BORDER,
+                                 width=2 if sel else 1)
         kind = it.get("kind", "dial")
         title = it.get("name") or "仪表"
-        c.create_text(x + 12, y + 15, text=title, anchor="w", fill=TEXT, font=TITLE_FONT)
-        c.create_text(x + w - 12, y + 15, text=CHAN_PICK.get(it.get("chan"), "-"),
-                      anchor="e", fill=SUBTEXT, font=TINY)
-        v, txt, nm = self._dash_val(it.get("chan"), it.get("idx", -1))
-        unit = self._dash_unit(it.get("chan"), it.get("idx", -1))
-        if kind == "dial":
-            self._dash_dial(c, x, y, w, h, it, v, unit)
-        elif kind == "ring":
-            self._dash_ring(c, x, y, w, h, it, v, unit)
-        elif kind == "thermo":
-            self._dash_thermo(c, x, y, w, h, it, v, unit)
-        elif kind == "attitude":
-            self._dash_attitude(c, x, y, w, h, it)
-        elif kind == "num":
-            self._dash_num_card(c, x, y, w, h, it, v, txt, unit)
-        elif kind == "lamp":
-            self._dash_lamp(c, x, y, w, h, it, v, txt, unit)
-        elif kind == "btn":
-            self._dash_btn(c, x, y, w, h, it)
-        elif kind == "card":
-            self._dash_wcard(c, x, y, w, h, it, v, txt, unit)
+        chan = CHAN_PICK.get(it.get("chan"), "-")
+        # 悬浮窗（frame=False）比卡片大：字、线、贴图都按放大倍数同步变精细，
+        # 否则表盘撑大了、读数和刻度还是小卡那一套，看着就「糊、不精细」。
+        # 本体卡片保持 1.0，不受影响。
+        prev_zf = getattr(self, "_dash_zf", 1.0)
+        zf = 1.0 if frame else max(1.0, min(2.4, min(w / float(DASH_W), h / float(DASH_H))))
+        self._dash_zf = zf
+        try:
+            if frame:
+                c.create_text(x + _dp(14), y + _dp(17), text=title, anchor="w",
+                              fill=TEXT, font=TITLE_FONT)
+                c.create_text(x + w - _dp(14) - room, y + _dp(17), text=chan,
+                              anchor="e", fill=SUBTEXT, font=TINY)
+            else:
+                # 名称和通道都写在系统标题栏里；画布内只留一个淡色通道小标签，
+                # 不再跟标题栏重复一遍「仪表」，也不再自己画一颗关闭 X。
+                self._dash_chan_tag(c, x, y, w, chan, zf)
+            v, txt, nm = self._dash_val(it.get("chan"), it.get("idx", -1))
+            unit = self._dash_unit(it.get("chan"), it.get("idx", -1))
+            if kind == "dial":
+                self._dash_dial(c, x, y, w, h, it, v, unit)
+            elif kind == "ring":
+                self._dash_ring(c, x, y, w, h, it, v, unit)
+            elif kind == "thermo":
+                self._dash_thermo(c, x, y, w, h, it, v, unit)
+            elif kind == "liquid":
+                self._dash_liquid(c, x, y, w, h, it, v, unit)
+            elif kind == "minimal":
+                self._dash_minimal(c, x, y, w, h, it, v, unit)
+            elif kind == "skin":
+                self._dash_skin(c, x, y, w, h, it, v, unit)
+            elif kind == "attitude":
+                self._dash_attitude(c, x, y, w, h, it)
+            elif kind == "num":
+                self._dash_num_card(c, x, y, w, h, it, v, txt, unit)
+            elif kind == "lamp":
+                self._dash_lamp(c, x, y, w, h, it, v, txt, unit)
+            elif kind == "btn":
+                self._dash_btn(c, x, y, w, h, it)
+            elif kind == "card":
+                self._dash_wcard(c, x, y, w, h, it, v, txt, unit)
+        finally:
+            self._dash_zf = prev_zf
+
+    def _dash_f(self, font):
+        """按当前仪表的放大倍数缩放字号（只在悬浮窗里 > 1）"""
+        z = getattr(self, "_dash_zf", 1.0)
+        if z <= 1.01:
+            return font
+        f = tuple(font)
+        if len(f) >= 2 and isinstance(f[1], (int, float)):
+            return (f[0], max(8, int(round(f[1] * z)))) + tuple(f[2:])
+        return font
+
+    def _dash_chan_tag(self, c, x, y, w, chan, zf):
+        """悬浮窗右上角的淡色通道小标签：比一行裸文字安静，也不抢表盘"""
+        fs = max(8, int(round(7 * zf)))
+        try:
+            tw = self._dash_text_w(chan, "Microsoft YaHei UI", fs)
+        except Exception:
+            tw = len(chan) * fs
+        pw = int(round(tw + 12 * zf))
+        ph = int(round(16 * zf))
+        px, py = x + w - _dp(14) - pw, y + _dp(10)
+
+        def paint(d, ss, img):
+            d.rounded_rectangle([0, 0, pw * ss - 1, ph * ss - 1],
+                                radius=ph * ss / 2.0, fill=PANEL2,
+                                outline=BORDER, width=max(1, int(ss)))
+
+        self._dash_pic(c, ("chantag", pw, ph, PANEL2, BORDER),
+                       pw, ph, paint, px, py)
+        c.create_text(px + pw / 2.0, py + ph / 2.0, text=chan,
+                      fill=SUBTEXT, font=("Microsoft YaHei UI", fs))
 
     # ---------- 指示灯 / 按钮 / 读写卡片 ----------
     @staticmethod
@@ -8869,12 +10044,94 @@ class App:
         return "#%02x%02x%02x" % tuple(int(a[k] + (b[k] - a[k]) * t) for k in range(3))
 
     def _dash_rrect(self, c, x1, y1, x2, y2, r, **kw):
-        """圆角矩形（Canvas 没有现成的，用平滑多边形凑）"""
-        r = max(1.0, min(r, (x2 - x1) / 2.0, (y2 - y1) / 2.0))
-        pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
-               x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
-               x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
-        return c.create_polygon(pts, smooth=True, **kw)
+        """圆角矩形（Canvas 版，边缘有台阶；能贴图的场合优先走 _dash_card_bg）"""
+        import math
+        r = max(0.0, min(r, (x2 - x1) / 2.0, (y2 - y1) / 2.0))
+        if r < 0.6:
+            return c.create_rectangle(x1, y1, x2, y2, **kw)
+        pts = []
+        for cx, cy, a0 in ((x2 - r, y1 + r, -90), (x2 - r, y2 - r, 0),
+                           (x1 + r, y2 - r, 90), (x1 + r, y1 + r, 180)):
+            for k in range(7):
+                a = math.radians(a0 + 90.0 * k / 6.0)
+                pts.extend((cx + r * math.cos(a), cy + r * math.sin(a)))
+        return c.create_polygon(pts, **kw)
+
+    # ---------- 抗锯齿贴图（Pillow 超采样） ----------
+    # Tk 的 arc / oval / line / polygon 都不做抗锯齿：在 200% 缩放的屏幕上，
+    # 卡片描边、表盘弧、圆环全是「台阶」，看着像一圈毛刺。这几块改成 Pillow 画，
+    # 3 倍画完缩回 1 倍（LANCZOS），边缘就干净了；悬浮窗放大时再提一档超采样，
+    # 免得表盘撑大了、线条和刻度还是按小卡那份分辨率画出来。
+    _DASH_SS = 2
+    _DASH_SS_FLOAT = 4
+
+    def _dash_pic(self, c, key, w, h, painter, x, y, ss=None):
+        """把 painter 画出来的图超采样后缩回 1× 贴到画布 (x,y)；同样的 key 复用同一张图。
+
+        painter(draw, ss, img)：在 ss 倍坐标系里画，img 方便打圆角遮罩。
+        返回 False 表示 Pillow 不可用，调用方自己退回 Canvas 画法。
+        """
+        if not _PIL_AIR:
+            return False
+        w, h = max(2, int(round(w))), max(2, int(round(h)))
+        zf = getattr(self, "_dash_zf", 1.0)
+        ss = int(ss or (self._DASH_SS_FLOAT if zf > 1.01 else self._DASH_SS))
+        cache = getattr(self, "_dash_pics", None)
+        if cache is None:
+            cache = self._dash_pics = {}
+        used = getattr(self, "_dash_pic_used", None)
+        if used is None:
+            used = self._dash_pic_used = set()
+        ck = (key, w, h, ss)            # 悬浮窗那份 4× 超采样别和本体 2× 的共用一张
+        pic = cache.get(ck)
+        if pic is None:
+            try:
+                img = _PILImage.new("RGBA", (w * ss, h * ss), (0, 0, 0, 0))
+                painter(_PILDraw.Draw(img), ss, img)
+                # LANCZOS 比 BOX 锐利：放大后的弧线 / 刻度边缘不发虚
+                _res = getattr(_PILImage, "Resampling", _PILImage).LANCZOS
+                # 先转预乘 alpha（RGBa）再缩：直接缩 RGBA 会把透明区的黑当成颜色平均进去，
+                # 弧线和刻度的边缘就多出一圈发灰的毛边（原来「仪表发虚」的元凶之一）
+                try:
+                    img = img.convert("RGBa")
+                except Exception:
+                    pass
+                small = img.resize((w, h), _res)
+                try:
+                    small = small.convert("RGBA")
+                except Exception:
+                    pass
+                pic = _PILImageTk.PhotoImage(small)
+            except Exception:
+                return False
+            cache[ck] = pic
+            if len(cache) > 96:               # 数值一直在跳：把这一轮没用到的清掉，别把内存吃光
+                for k in [k for k in cache if k not in used]:
+                    cache.pop(k, None)
+        used.add(ck)
+        c.create_image(int(round(x)), int(round(y)), image=pic, anchor="nw")
+        return True
+
+    def _dash_cap(self, d, C, R, phi, w, col):
+        """圆头弧的端帽：在弧的端点补一个小圆，弧线看着才像 Web 里的圆头进度条"""
+        import math
+        a = math.radians(phi)
+        px, py = C[0] + R * math.cos(a), C[1] + R * math.sin(a)
+        rr = w / 2.0
+        d.ellipse([px - rr, py - rr, px + rr, py + rr], fill=col)
+
+    def _dash_card_bg(self, c, x, y, w, h, r=14, fill=None, outline=None, ow=1):
+        """卡片 / 内面板 / 输入槽的底：实色圆角 + 细描边，圆角走抗锯齿"""
+        fill = DASH_CARD if fill is None else fill
+        w, h = max(2, int(round(w))), max(2, int(round(h)))
+        ow = max(0, int(ow or 0))
+
+        def paint(d, ss, img):
+            d.rounded_rectangle([0, 0, w * ss - 1, h * ss - 1], radius=r * ss,
+                                fill=fill, outline=outline or None,
+                                width=max(1, int(round(ow * ss))) if (outline and ow) else 0)
+
+        return self._dash_pic(c, ("card", int(r), fill, outline, ow), w, h, paint, x, y)
 
     def _dash_vgrad(self, c, x1, y1, x2, y2, r, c_top, c_bot):
         """圆角矩形内的竖直渐变：一行一行画，边缘按圆角收进去（比色块像真按钮）"""
@@ -8895,35 +10152,25 @@ class App:
                           fill=col, width=2)
             yy += 1.0
 
-    def _dash_face(self, c, x1, y1, x2, y2, base, pressed=False, r=11,
-                   label="", font=None, sub=""):
-        """一颗有立体感的按钮面：投影 + 上亮下暗的渐变 + 高光线 + 文字（按下时整体下沉）"""
-        font = font or ("Microsoft YaHei UI", 12, "bold")
-        if not pressed:
-            self._dash_rrect(c, x1 + 1.5, y1 + 4.5, x2 + 1.5, y2 + 4.5, r,
-                             fill="#080b0e", outline="")
-        else:
-            y1 += 2.5
-            y2 += 2.5
-        top = self._dash_mix(base, "#ffffff", 0.26 if not pressed else 0.12)
-        bot = self._dash_mix(base, "#000000", 0.26)
-        edge = self._dash_mix(base, "#000000", 0.60)
-        self._dash_rrect(c, x1, y1, x2, y2, r, fill=bot, outline="")
-        self._dash_vgrad(c, x1 + 1, y1 + 1, x2 - 1, y2 - 1, max(1, r - 1), top, bot)
-        if not pressed:                        # 顶上那道高光，看着才像凸起来的
-            c.create_line(x1 + r * 0.9, y1 + 1.8, x2 - r * 0.9, y1 + 1.8,
-                          fill=self._dash_mix(base, "#ffffff", 0.70))
-        c.create_line(x1 + r * 0.9, y2 - 1.0, x2 - r * 0.9, y2 - 1.0,
-                      fill=self._dash_mix(base, "#000000", 0.30))
-        self._dash_rrect(c, x1, y1, x2, y2, r, fill="", outline=edge)
+    def _dash_face(self, c, x1, y1, x2, y2, base, pressed=False, r=8,
+                   label="", font=None, sub="", fg="#ffffff"):
+        """按钮面（Web 风格）：一块实色圆角，按下时颜色压深一档；无投影无高光"""
+        font = self._dash_f(font or ("Microsoft YaHei UI", 12, "bold"))
+        fill = self._dash_mix(base, "#000000", 0.12) if pressed else base
+        bw = max(2, int(round(x2 - x1)))
+        bh = max(2, int(round(y2 - y1)))
+
+        def paint(d, ss, img):
+            d.rounded_rectangle([0, 0, bw * ss - 1, bh * ss - 1], radius=r * ss, fill=fill)
+
+        if not self._dash_pic(c, ("face", int(r), fill), bw, bh, paint, x1, y1):
+            self._dash_rrect(c, x1, y1, x2, y2, r, fill=fill, outline="")
         cy = (y1 + y2) / 2
         if label:
-            c.create_text(x1 + (x2 - x1) / 2, cy + 1.2, text=label,
-                          fill=self._dash_mix(base, "#000000", 0.72), font=font)
-            c.create_text(x1 + (x2 - x1) / 2, cy, text=label, fill="#ffffff", font=font)
+            c.create_text(x1 + (x2 - x1) / 2, cy, text=label, fill=fg, font=font)
         if sub:
             c.create_text(x1 + (x2 - x1) / 2, y2 + 17, text=sub,
-                          fill=SUBTEXT, font=TINY, width=(x2 - x1) - 6)
+                          fill=SUBTEXT, font=self._dash_f(TINY), width=(x2 - x1) - 6)
     def _dash_wkey(self, it):
         return "dash:%d" % id(it)
 
@@ -8964,7 +10211,7 @@ class App:
 
     def _dash_wr_area(self, w, h, y0=None):
         """仪表上那颗「写入」按钮的位置（画图和点击判定共用，改一处就同步）"""
-        bw = max(96, min(200, w - 60))
+        bw = max(_dp(96), min(_dp(200), w - _dp(60)))
         bh = 30
         by = (y0 if y0 is not None else h - 92)
         return ((w - bw) // 2, by, bw, bh)
@@ -8979,31 +10226,39 @@ class App:
         if it.get("linv"):
             on = (v is not None and not on) if v is not None else False
         col = DASH_LAMP_COLOR.get(it.get("lcolor", "绿"), ACCENT)
-        top = y + 40
-        bot = y + h - 78
+        top = y + _dp(40)
+        bot = y + h - _dp(78)
         cy = (top + bot) / 2
         cx = x + w / 2
-        rad = max(18, min(56, (bot - top) / 2 - 8, w / 2 - 30))
-        c.create_oval(cx - rad - 8, cy - rad - 8, cx + rad + 8, cy + rad + 8,
-                      fill=PANEL, outline=BORDER)
-        if on:                                       # 亮：外圈淡淡的光晕
-            for k in (rad + 15, rad + 9):
-                c.create_oval(cx - k, cy - k, cx + k, cy + k, fill="", outline=col, width=1)
-            c.create_oval(cx - rad + 4, cy - rad + 4, cx + rad - 4, cy + rad - 4,
-                          fill=col, outline=col)
-            c.create_oval(cx - rad * 0.46, cy - rad * 0.62, cx - rad * 0.02, cy - rad * 0.18,
-                          fill="#ffffff", outline="")
-        else:
-            c.create_oval(cx - rad + 4, cy - rad + 4, cx + rad - 4, cy + rad - 4,
-                          fill="#232c36", outline=BORDER, width=2)
-        c.create_text(cx, cy + rad + 30, text="亮" if on else "灭",
-                      fill=col if on else SUBTEXT, font=("Microsoft YaHei UI", 11, "bold"))
-        c.create_text(cx, cy + rad + 52,
+        rad = max(_dp(18), min(_dp(56), (bot - top) / 2 - _dp(8), w / 2 - _dp(30)))
+        rr = rad + _dp(10)                # 外圈灰底比自己大一圈
+        sz = int(round(rr * 2))
+
+        def paint(d, ss, img):
+            d.ellipse([0, 0, sz * ss - 1, sz * ss - 1], fill=DASH_TRACK)
+            a, b = (rr - rad) * ss, (rr + rad) * ss - 1
+            if on:                        # 亮：一块实色圆片（无光晕）
+                d.ellipse([a, a, b, b], fill=col)
+            else:                          # 灭：卡片底 + 细描边
+                d.ellipse([a, a, b, b], fill=DASH_CARD, outline=BORDER,
+                          width=max(1, int(2 * ss)))
+
+        if not self._dash_pic(c, ("lamp", int(rad), on, col), sz, sz, paint,
+                              cx - rr, cy - rr):
+            c.create_oval(cx - rr, cy - rr, cx + rr, cy + rr, fill=DASH_TRACK, outline="")
+            if on:
+                c.create_oval(cx - rad, cy - rad, cx + rad, cy + rad, fill=col, outline="")
+            else:
+                c.create_oval(cx - rad, cy - rad, cx + rad, cy + rad,
+                              fill=DASH_CARD, outline=BORDER, width=2)
+        c.create_text(cx, cy + rad + _dp(30), text="亮" if on else "灭",
+                      fill=col if on else SUBTEXT, font=self._dash_f(("Microsoft YaHei UI", 11, "bold")))
+        c.create_text(cx, cy + rad + _dp(52),
                       text="%s %s（%s %.2f）" % (self._dash_num(v), unit,
                                                 "≤" if it.get("linv") else "≥", thr),
-                      fill=TEXT, font=("Consolas", 10, "bold"))
+                      fill=TEXT, font=self._dash_f(("Consolas", 10, "bold")), width=w - 16)
         _, _, nm = self._dash_val(it.get("chan"), it.get("idx", -1))
-        c.create_text(cx, y + h - 14, text=nm or "（未绑定数据项）", fill=SUBTEXT, font=TINY)
+        c.create_text(cx, y + h - _dp(14), text=nm or "（未绑定数据项）", fill=SUBTEXT, font=self._dash_f(TINY))
 
     def _dash_btn(self, c, x, y, w, h, it):
         """按钮：点一下就把预设值写到从站的线圈 / 保持寄存器"""
@@ -9011,26 +10266,47 @@ class App:
         bx0, by0 = x + bx0, y + by0
         st = self._dash_wstate(it)
         pending = bool(st and st.get("pending"))
-        ok = bool(st and st.get("ok"))
-        base = ACCENT if ok else ("#1f4e86" if pending else "#2f6db8")
         mode = self._dash_btn_mode(it)
-        lv = 1 if not self._btn_lv.get(self._dash_wkey(it), 0) else 0
-        if mode == "latch":
-            lab = "自锁 → %d" % lv          # 这次点下去要写的电平
-            tip = "自锁：一下 1、一下 0"
-        elif mode == "pulse":
-            lab = "按住写 1"
-            tip = "复位：按住写 1、松手写 0"
-        else:
-            lab = "写入 %s" % it.get("wval", "1")
-            tip = "点一下按钮就写下去"
+        on = self._dash_btn_on(it, pending)
+        # 1 态走主色、0 态走"安静"的淡色：一眼能看出按钮现在是 1 还是 0
+        base = DASH_ACC if on else self._dash_mix(PANEL2, DASH_ACC, 0.16)
         self._dash_face(c, bx0, by0, bx0 + bw, by0 + bh, base, pressed=pending,
-                        label=lab,
-                        font=("Microsoft YaHei UI", 14, "bold"),
+                        label=self._dash_btn_label(it, on),
+                        fg="#ffffff" if on else TEXT,
+                        font=self._dash_f(("Microsoft YaHei UI", 14, "bold")),
                         sub=self._dash_wtarget_text(it))
         ttxt, tcol = self._dash_wtime_text(it)
-        c.create_text(x + w / 2, by0 + bh + 42, text=ttxt or tip,
-                      fill=tcol, font=TINY, width=w - 24)
+        c.create_text(x + w / 2, by0 + bh + 42, text=ttxt or self._dash_btn_tip(it, on),
+                      fill=tcol, font=self._dash_f(TINY), width=w - 24)
+
+    def _dash_btn_on(self, it, pending=False):
+        """这颗按钮现在算 1 态还是 0 态：复位看按没按着，自锁看当前电平，单次写永远是主色"""
+        mode = self._dash_btn_mode(it)
+        if mode == "pulse":
+            return bool(getattr(self, "_dash_pulse", None) is it)
+        if mode == "latch":
+            lv = getattr(self, "_btn_lv", None) or {}
+            return bool(lv.get(self._dash_wkey(it), 0))
+        return True
+
+    def _dash_btn_label(self, it, on):
+        """按钮面文字：1 态 / 0 态各有一份可自定义的文字，没填就按方式给默认"""
+        mode = self._dash_btn_mode(it)
+        if mode == "single":
+            return str(it.get("t1") or ("写入 %s" % it.get("wval", "1")))
+        if mode == "latch":
+            dft = "写 0" if on else "写 1"          # 点一下要写哪个电平
+        else:
+            dft = "松手写 0" if on else "按住写 1"   # 复位：按着是 1，松开回 0
+        return str(it.get("t1" if on else "t0") or dft)
+
+    def _dash_btn_tip(self, it, on):
+        mode = self._dash_btn_mode(it)
+        if mode == "latch":
+            return "当前 %d，点一下写 %d" % (1 if on else 0, 0 if on else 1)
+        if mode == "pulse":
+            return "复位：按住写 1、松手写 0"
+        return "点一下按钮就写下去"
 
     def _dash_card_geom(self, w, h):
         """读写卡片的各个位置：画、放输入框、点哪儿算哪个按钮，全用这一份"""
@@ -9045,6 +10321,10 @@ class App:
         g["value"] = max(46, (34 + iy) / 2 + 4)
         g["unit"] = min(g["value"] + 26, iy - 14)
         return g
+
+    def _dash_fs(self, size):
+        """基准字号按当前仪表放大倍数走（悬浮窗里表盘大、读数也要大）"""
+        return max(8, int(round(size * getattr(self, "_dash_zf", 1.0))))
 
     def _dash_fit_size(self, text, maxw, family, size, weight="bold", floor=11):
         """量一下字宽，太宽就把字号往小调，别把数字撑出卡片"""
@@ -9066,32 +10346,50 @@ class App:
             s -= 1
         return s
 
+    def _dash_text_w(self, text, family, size, weight="normal"):
+        """量字宽（带缓存的 tkfont），用来把「数值 + 单位」摆成一行居中"""
+        try:
+            import tkinter.font as tkfont
+        except Exception:
+            return len(str(text)) * size * 0.6
+        cache = getattr(self, "_dash_fonts", None)
+        if cache is None:
+            cache = self._dash_fonts = {}
+        key = (family, size, weight)
+        f = cache.get(key)
+        if f is None:
+            f = cache[key] = tkfont.Font(family=family, size=size, weight=weight)
+        try:
+            return f.measure(str(text))
+        except Exception:
+            return len(str(text)) * size * 0.6
+
     def _dash_wcard(self, c, x, y, w, h, it, v, txt, unit):
         """读写卡片：大字实时值 + 单位 + 输入框（回车写）；读一次 / 持续读挪到按钮仪表的参数框里"""
         show = self._dash_num(v) if v is not None else (txt or "—")
         g = self._dash_card_geom(w, h)
-        # 卡片面板：往里缩一圈、底色比仪表板亮一档，看着是「一张卡」
-        self._dash_rrect(c, x + 8, y + 34, x + w - 8, y + h - 8, 12,
-                         fill=PANEL2, outline=BORDER)
-        c.create_line(x + 18, y + 35.2, x + w - 18, y + 35.2,
-                      fill=self._dash_mix(PANEL2, "#ffffff", 0.13))
-        c.create_text(x + w / 2, y + g["value"], text=show, fill=TEXT,
-                      font=("Consolas",
-                            self._dash_fit_size(show, w - 34, "Consolas", 30), "bold"))
-        if unit:
-            c.create_text(x + w / 2, y + g["unit"], text=unit, fill=SUBTEXT, font=SMALL)
+        # 卡片内面板：比卡片底再暗/浅一档的圆角块（Web 里就是卡里再套一个 card）
+        self._dash_card_bg(c, x + _dp(8), y + _dp(34), w - _dp(16), h - _dp(42), _dp(10), DASH_TRACK, None, 0)
+        size = min(_dp(24), self._dash_fit_size(show, w - _dp(34), "Consolas", _dp(24)))
+        if unit:                                  # 数值和单位排一行居中，单位小一号跟在后面
+            tw = self._dash_text_w(show, "Consolas", size, "bold")
+            ux = x + w / 2 - (tw + 6) / 2
+            c.create_text(ux, y + g["value"], text=show, anchor="w", fill=TEXT,
+                          font=("Consolas", size, "bold"))
+            c.create_text(ux + tw + 6, y + g["value"], text=unit, anchor="w",
+                          fill=SUBTEXT, font=self._dash_f(SMALL))
+        else:
+            c.create_text(x + w / 2, y + g["value"], text=show, fill=TEXT,
+                          font=("Consolas", size, "bold"))
         rx, ry, rw, rh = g["input"]
-        # 输入框：凹下去的一格（里面放的是真 Entry，见 _dash_card_entry）
-        self._dash_rrect(c, x + rx, y + ry, x + rx + rw, y + ry + rh, 7,
-                         fill="#0a0e13", outline=self._dash_mix(BORDER, "#ffffff", 0.06))
-        c.create_line(x + rx + 6, y + ry + 1.2, x + rx + rw - 6, y + ry + 1.2,
-                      fill="#05080b")
+        # 输入框：浅槽 + 1px 描边（里面放的是真 Entry，见 _dash_card_entry）
+        self._dash_card_bg(c, x + rx, y + ry, rw, rh, 7, DASH_CARD, BORDER, 1)
         self._dash_card_entry(c, x, y, w, h, it)
         ttxt, tcol = self._dash_wtime_text(it)
         c.create_text(x + w / 2, y + g["target"], text=self._dash_wtarget_text(it),
-                      fill=SUBTEXT, font=TINY, width=w - 20)
+                      fill=SUBTEXT, font=self._dash_f(TINY), width=w - 12)
         c.create_text(x + w / 2, y + g["result"], text=ttxt or "输入数值后按回车",
-                      fill=tcol, font=TINY, width=w - 24)
+                      fill=tcol, font=self._dash_f(TINY), width=w - 12)
 
     def _dash_card_entry(self, c, x, y, w, h, it):
         """在卡片上摆一个真输入框：重画时复用同一个 Entry，别把用户打的字弄丢"""
@@ -9116,11 +10414,11 @@ class App:
                     rec["entry"].destroy()
                 except Exception:
                     pass
-            e = tk.Entry(c, bg="#0a0e13", fg=TEXT, insertbackground=ACCENT,
+            e = tk.Entry(c, bg=DASH_CARD, fg=TEXT, insertbackground=DASH_ACC,
                          relief="flat", bd=0, highlightthickness=1,
-                         highlightbackground="#0a0e13", highlightcolor=ACCENT,
-                         font=("Consolas", 13, "bold"), justify="center",
-                         selectbackground=ACCENT2, selectforeground="#ffffff")
+                         highlightbackground=BORDER, highlightcolor=DASH_ACC,
+                         font=self._dash_f(("Consolas", 13, "bold")), justify="center",
+                         selectbackground=PAL["selected"], selectforeground=TEXT)
             e.insert(0, str(it.get("wval", "1")))
             e.bind("<Return>", lambda ev, t=it, wd=e: self._dash_card_write(t, wd))
             e.bind("<KP_Enter>", lambda ev, t=it, wd=e: self._dash_card_write(t, wd))
@@ -9214,116 +10512,388 @@ class App:
         return cx + rad * math.cos(a), cy - rad * math.sin(a)
 
     def _dash_dial(self, c, x, y, w, h, it, v, unit):
-        """指针表盘：指针扫 270°，带刻度、绿黄红三区、中心读数（经典模拟表盘）"""
+        """指针表盘（Web 风格）：灰色底轨 + 一段主色弧 + 细针 + 中心大读数"""
         r = self._dash_ratio(it, v)
         cx, cy = x + w / 2, y + h / 2 + 2
-        rad = max(44, min(w / 2 - 26, h / 2 - 36))
-        for a0, a1, col in ((0.0, 1.0, BORDER), (0.0, 0.70, ACCENT),
-                            (0.70, 0.90, WARN), (0.90, 1.0, ERR)):
+        rad = max(_dp(46), min(w / 2 - _dp(22), h / 2 - _dp(30)))
+        zf = getattr(self, "_dash_zf", 1.0)
+        th = _dp(11) * zf                     # 表盘放大了，弧也跟着变粗，别细成一根线
+        col = DASH_ACC if r < 0.70 else (WARN if r < 0.90 else ERR)
+        pad = th + _dp(5)
+        size = int(round((rad + pad) * 2))
+        # 刻度线细了在半屏上是「灰雾」，用更实的颜色 + 更粗的线，缩放后还能看清
+        tk_major = self._dash_mix(SUBTEXT, TEXT, 0.50)
+        tk_minor = self._dash_mix(DASH_TRACK, SUBTEXT, 0.55)
+        # 底轨整条先铺满，再按比例压上主色弧：一眼能看出「走了多少」
+        # 全部走 Pillow 画（弧、刻度、针），高分屏上弧线才没有台阶
+        def paint(d, ss, img):
+            import math
+            C = (size * ss / 2.0, size * ss / 2.0)
+            R = rad * ss
+            W = max(2, int(round(th * ss)))
+            box = [C[0] - R, C[1] - R, C[0] + R, C[1] + R]
+            d.arc(box, 135, 405, fill=DASH_TRACK, width=W)          # 底轨（顺时针 270°）
+            if r > 0.004:
+                d.arc(box, 135, 135 + 270.0 * r, fill=col, width=W)
+                self._dash_cap(d, C, R, 135, W, col)
+                self._dash_cap(d, C, R, 135 + 270.0 * r, W, col)
+            nt = 11 if zf <= 1.01 else 21     # 放大后补刻度，稀疏的 11 格看着糙
+            for k in range(nt):
+                t = k / float(nt - 1)
+                major = (k % (5 if zf <= 1.01 else 10) == 0)
+                a = math.radians(135 + 270.0 * t)
+                inner = rad - th / 2.0            # 刻度贴着弧的内沿走，弧变粗也不会脱开
+                r0 = (inner - (_dp(16) if major else _dp(11))) * ss
+                r1 = (inner - _dp(4)) * ss
+                d.line([(C[0] + r0 * math.cos(a), C[1] + r0 * math.sin(a)),
+                        (C[0] + r1 * math.cos(a), C[1] + r1 * math.sin(a))],
+                       fill=tk_major if major else tk_minor,
+                       width=max(2, int(round((_dp(2.2) if major else _dp(1.8)) * ss))))
+            a = math.radians(135 + 270.0 * r)                       # 指针
+            nw = max(_dp(4), int(round(_dp(4) * zf * ss)))
+            tip = (C[0] + rad * 0.74 * ss * math.cos(a),
+                   C[1] + rad * 0.74 * ss * math.sin(a))
+            a2 = a + math.pi
+            tail = (C[0] + _dp(10) * ss * math.cos(a2), C[1] + _dp(10) * ss * math.sin(a2))
+            d.line([tail, tip], fill=col, width=nw)
+            h5 = _dp(5) * ss
+            d.ellipse([C[0] - h5, C[1] - h5, C[0] + h5, C[1] + h5], fill=col)
+
+        if not self._dash_pic(c, ("dial", int(rad), int(th), int(round(r * 200)), col),
+                              size, size, paint, cx - rad - pad, cy - rad - pad):
             c.create_arc(cx - rad, cy - rad, cx + rad, cy + rad, style="arc",
-                         start=225 - 270 * a0, extent=-270 * max(0.0, a1 - a0),
-                         outline=col, width=8)
-        for k in range(11):                       # 11 根刻度，每 5 根一根长的
-            t = k / 10.0
-            major = (k % 5 == 0)
-            ang = 225 - 270 * t
-            p0 = self._dash_arc_pt(cx, cy, rad - (16 if major else 11), ang)
-            p1 = self._dash_arc_pt(cx, cy, rad - 4, ang)
-            c.create_line(p0[0], p0[1], p1[0], p1[1],
-                          fill=SUBTEXT if major else "#3a4653",
-                          width=2 if major else 1)
-        c.create_text(*self._dash_arc_pt(cx, cy, rad - 30, 232),
-                      text=self._dash_num(it.get("min")), fill=SUBTEXT, font=TINY)
-        c.create_text(*self._dash_arc_pt(cx, cy, rad - 30, -52),
-                      text=self._dash_num(it.get("max")), fill=SUBTEXT, font=TINY)
-        col = ACCENT if r < 0.70 else (WARN if r < 0.90 else ERR)
-        ang = 225 - 270 * r
-        tip = self._dash_arc_pt(cx, cy, rad * 0.80, ang)
-        tail = self._dash_arc_pt(cx, cy, 16, ang + 180)
-        c.create_line(tip[0], tip[1], tail[0], tail[1], fill=col, width=3,
-                      capstyle="round")
-        c.create_oval(cx - 7, cy - 7, cx + 7, cy + 7, fill=PANEL2, outline=BORDER, width=2)
-        c.create_oval(cx - 3, cy - 3, cx + 3, cy + 3, fill=col, outline="")
-        c.create_text(cx, cy + 40, text="%s %s" % (self._dash_num(v), unit),
-                      fill=TEXT, font=("Consolas", 15, "bold"))
-        c.create_text(cx, cy + 60, text="%d%%" % round(r * 100), fill=col, font=TINY)
+                         start=225, extent=-270, outline=DASH_TRACK, width=th)
+            if r > 0.004:
+                c.create_arc(cx - rad, cy - rad, cx + rad, cy + rad, style="arc",
+                             start=225, extent=-270 * r, outline=col, width=th)
+            ang = 225 - 270 * r
+            tip = self._dash_arc_pt(cx, cy, rad * 0.74, ang)
+            tail = self._dash_arc_pt(cx, cy, 10, ang + 180)
+            c.create_line(tip[0], tip[1], tail[0], tail[1], fill=col, width=3,
+                          capstyle="round")
+            c.create_oval(cx - _dp(5), cy - _dp(5), cx + _dp(5), cy + _dp(5), fill=col, outline="")
+        # 中心读数放下半圈里：字号按卡宽收，别顶到左右的 min / max 刻度字
+        show = "%s %s" % (self._dash_num(v), unit)
+        c.create_text(cx, cy + rad * 0.44, text=show, fill=TEXT,
+                      font=("Consolas",
+                            self._dash_fit_size(show, rad * 1.5, "Consolas", self._dash_fs(15)), "bold"))
+        c.create_text(cx, cy + rad * 0.44 + _dp(21), text="%d%%" % round(r * 100),
+                      fill=SUBTEXT, font=self._dash_f(SMALL))
         _, _, nm = self._dash_val(it.get("chan"), it.get("idx", -1))
-        c.create_text(x + w / 2, y + h - 14,
+        c.create_text(x + w / 2, y + h - _dp(14),
                       text=("数据项 %s" % nm) if nm else "（未绑定数据项）",
-                      fill=SUBTEXT, font=TINY)
+                      fill=SUBTEXT, font=self._dash_f(SMALL))
 
     def _dash_ring(self, c, x, y, w, h, it, v, unit):
-        """圆环表：整圈按比例走一圈，圆头收口，中间百分比"""
+        """圆环表（Web 风格）：一圈灰色底轨 + 主色进度，中间百分比"""
         r = self._dash_ratio(it, v)
         cx, cy = x + w / 2, y + h / 2 + 2
-        rad = max(38, min(w / 2 - 30, h / 2 - 34))
-        th = max(8, min(16, rad * 0.20))
-        c.create_oval(cx - rad, cy - rad, cx + rad, cy + rad, outline=BORDER, width=th)
-        col = ACCENT if r < 0.70 else (WARN if r < 0.90 else ERR)
-        if r > 0.004:
-            c.create_arc(cx - rad, cy - rad, cx + rad, cy + rad, style="arc",
-                         start=90, extent=-359.9 * r, outline=col, width=th)
-            for ang in (90, 90 - 360 * r):
-                p = self._dash_arc_pt(cx, cy, rad, ang)
-                c.create_oval(p[0] - th / 2 + 1, p[1] - th / 2 + 1,
-                              p[0] + th / 2 - 1, p[1] + th / 2 - 1,
-                              fill=col, outline="")
-        c.create_text(cx, cy - 8, text="%d%%" % round(r * 100), fill=TEXT,
-                      font=("Consolas", 22, "bold"))
-        c.create_text(cx, cy + 22, text="%s %s" % (self._dash_num(v), unit),
-                      fill=col, font=("Consolas", 11, "bold"))
+        rad = max(_dp(40), min(w / 2 - _dp(26), h / 2 - _dp(30)))
+        th = max(_dp(11), min(_dp(17), rad * 0.20))
+        col = DASH_ACC if r < 0.70 else (WARN if r < 0.90 else ERR)
+        pad = th + _dp(5)
+        size = int(round((rad + pad) * 2))
+
+        def paint(d, ss, img):
+            C = (size * ss / 2.0, size * ss / 2.0)
+            R = rad * ss
+            W = max(2, int(round(th * ss)))
+            box = [C[0] - R, C[1] - R, C[0] + R, C[1] + R]
+            d.ellipse(box, outline=DASH_TRACK, width=W)          # 一圈灰底轨
+            if r > 0.004:                                        # 从正上方顺时针压进度
+                d.arc(box, 270, 270 + 359.9 * r, fill=col, width=W)
+                self._dash_cap(d, C, R, 270, W, col)
+                self._dash_cap(d, C, R, 270 + 359.9 * r, W, col)
+
+        if not self._dash_pic(c, ("ring", int(rad), int(th), int(round(r * 200)), col),
+                              size, size, paint, cx - rad - pad, cy - rad - pad):
+            c.create_oval(cx - rad, cy - rad, cx + rad, cy + rad,
+                          outline=DASH_TRACK, width=th)
+            if r > 0.004:
+                c.create_arc(cx - rad, cy - rad, cx + rad, cy + rad, style="arc",
+                             start=90, extent=-359.9 * r, outline=col, width=th)
+        c.create_text(cx, cy - _dp(8), text="%d%%" % round(r * 100), fill=TEXT,
+                      font=self._dash_f(("Consolas", 22, "bold")))
+        c.create_text(cx, cy + _dp(23), text="%s %s" % (self._dash_num(v), unit),
+                      fill=SUBTEXT, font=self._dash_f(("Consolas", 12, "bold")))
         _, _, nm = self._dash_val(it.get("chan"), it.get("idx", -1))
-        c.create_text(x + w / 2, y + h - 14,
+        c.create_text(x + w / 2, y + h - _dp(14),
                       text=("数据项 %s" % nm) if nm else "（未绑定数据项）",
-                      fill=SUBTEXT, font=TINY)
+                      fill=SUBTEXT, font=self._dash_f(SMALL))
+
+    # ---------- 开源仪表：波浪液位 / 极简环形 / 贴图工业表盘 ----------
+    def _dash_paste_img(self, c, key, im, x, y):
+        """缓存并贴一张已经画好的 PIL RGBA 图（开源仪表内核共用）"""
+        if not _PIL_AIR or im is None:
+            return False
+        cache = getattr(self, "_dash_pics", None)
+        if cache is None:
+            cache = self._dash_pics = {}
+        used = getattr(self, "_dash_pic_used", None)
+        if used is None:
+            used = self._dash_pic_used = set()
+        ck = (key, im.size)
+        pic = cache.get(ck)
+        if pic is None:
+            try:
+                pic = _PILImageTk.PhotoImage(im)
+            except Exception:
+                return False
+            cache[ck] = pic
+            if len(cache) > 96:
+                for k in [k for k in cache if k not in used]:
+                    cache.pop(k, None)
+        used.add(ck)
+        c.create_image(int(round(x)), int(round(y)), image=pic, anchor="nw")
+        return True
+
+    def _dash_oss_ready(self):
+        return bool(_PIL_AIR and _OGG is not None)
+
+    def _dash_liquid(self, c, x, y, w, h, it, v, unit):
+        """波浪液位表（MIT：react-liquid-gauge-typescript，圆形裁剪 + 正弦波动画）"""
+        r = self._dash_ratio(it, v)
+        cx, cy = x + w / 2, y + h / 2 + 2
+        rad = max(_dp(44), min(w / 2 - _dp(30), h / 2 - _dp(44)))
+        size = int(round(rad * 2))
+        col = DASH_ACC if r < 0.70 else (WARN if r < 0.90 else ERR)
+        phase = 0
+        if self._dash_oss_ready():
+            # 相位量化 16 帧：波浪持续缓慢流动，又不会每 40 ms 重画贴图
+            phase = int((time.monotonic() / 3.0 % 1.0) * 16)
+            ss = 4 if getattr(self, "_dash_zf", 1.0) > 1.01 else 2
+            im = _OGG.liquid_fill(r, size, col, phase=phase / 16.0, ss=ss)
+            self._dash_paste_img(c, ("liquid", int(round(r * 200)), col, phase),
+                                 im, cx - size / 2, cy - size / 2)
+        else:
+            c.create_oval(cx - rad, cy - rad, cx + rad, cy + rad,
+                          outline=col, width=4)
+            fill_h = 2 * rad * r
+            c.create_rectangle(cx - rad + _dp(6), cy + rad - fill_h,
+                               cx + rad - _dp(6), cy + rad - _dp(6),
+                               fill=col, outline="")
+        c.create_text(cx, cy - _dp(10), text="%d%%" % round(r * 100), fill=TEXT,
+                      font=self._dash_f(("Consolas", 22, "bold")))
+        show = "%s %s" % (self._dash_num(v), unit)
+        submerged = r > 0.5 - 30.0 / (2.0 * max(1.0, rad))
+        c.create_text(cx, cy + _dp(20), text=show,
+                      fill=("#ffffff" if submerged else SUBTEXT),
+                      font=("Consolas", self._dash_fit_size(show, rad * 1.5, "Consolas", self._dash_fs(11)), "bold"))
+        _, _, nm = self._dash_val(it.get("chan"), it.get("idx", -1))
+        c.create_text(x + w / 2, y + h - _dp(14),
+                      text=("数据项 %s" % nm) if nm else "（未绑定数据项）",
+                      fill=SUBTEXT, font=self._dash_f(SMALL))
+
+    def _dash_minimal(self, c, x, y, w, h, it, v, unit):
+        """极简环形表（MIT：naikus/svg-gauge，270° 细弧 + 中心读数）"""
+        r = self._dash_ratio(it, v)
+        cx, cy = x + w / 2, y + h / 2 + 2
+        rad = max(_dp(46), min(w / 2 - _dp(26), h / 2 - _dp(42)))
+        size = int(round(rad * 2 / 0.80))       # svg-gauge 的 dialRadius 占 viewBox 80%
+        col = DASH_ACC if r < 0.70 else (WARN if r < 0.90 else ERR)
+        if self._dash_oss_ready():
+            ss = 4 if getattr(self, "_dash_zf", 1.0) > 1.01 else 2
+            im = _OGG.minimal_arc(r, size, col, track=DASH_TRACK, ss=ss)
+            self._dash_paste_img(c, ("minimal", int(round(r * 200)), col),
+                                 im, cx - size / 2, cy - size / 2)
+        else:
+            rr = rad
+            c.create_arc(cx - rr, cy - rr, cx + rr, cy + rr, style="arc",
+                         start=225, extent=-270, outline=DASH_TRACK, width=3)
+            if r > 0.004:
+                c.create_arc(cx - rr, cy - rr, cx + rr, cy + rr, style="arc",
+                             start=225, extent=-270 * r, outline=col, width=4)
+        show = "%s %s" % (self._dash_num(v), unit)
+        c.create_text(cx, cy - _dp(6), text=show, fill=TEXT,
+                      font=("Consolas", self._dash_fit_size(show, rad * 1.5, "Consolas", self._dash_fs(20)), "bold"))
+        c.create_text(cx, cy + _dp(22), text="%d%%" % round(r * 100),
+                      fill=SUBTEXT, font=self._dash_f(TINY))
+        _, _, nm = self._dash_val(it.get("chan"), it.get("idx", -1))
+        c.create_text(x + w / 2, y + h - _dp(14),
+                      text=("数据项 %s" % nm) if nm else "（未绑定数据项）",
+                      fill=SUBTEXT, font=self._dash_f(SMALL))
+
+    def _dash_skin_base(self, skin, theme, size):
+        """开源表盘底图（GitHub MIT 内核，按当前尺寸超采样实时画）
+
+        以前是把 300×300 的 PNG 拉伸到 size：悬浮窗一放大，弧线和刻度全糊成一片。
+        现在按实际尺寸用 6× / 4× 超采样重画，任意放大都保持锐利；
+        仪表皮肤/*.png 只作为离线预览和许可留存，运行时不再依赖它们的分辨率。
+        """
+        cache = getattr(self, "_dash_skin_imgs", None)
+        if cache is None:
+            cache = self._dash_skin_imgs = {}
+        ck = (skin, theme, size)
+        if ck in cache:
+            return cache[ck]
+        track = DASH_TRACK
+        major = SUBTEXT
+        minor = self._dash_mix(track, major, 0.45)
+        im = None
+        if self._dash_oss_ready():
+            try:
+                if skin == "hmi":
+                    ticks = 40 if size < 460 else 60
+                    im = _OGG.HmiArcRenderer.base(size, track, minor, major,
+                                                  ss=6, ticks=ticks)
+                else:
+                    ticks = 11 if size < 320 else (21 if size < 520 else 31)
+                    im = _OGG.industrial_face(size, track, major, major,
+                                              ss=6, ticks=ticks)
+            except Exception:
+                im = None
+        if im is None:                       # 内核没加载成功：退回皮肤 PNG
+            fname = ("开源工业刻度表盘" if skin == "industrial" else "开源HMI圆弧表盘") + "_%s.png" % theme
+            path = self._asset(os.path.join("仪表皮肤", fname))
+            if os.path.exists(path):
+                try:
+                    im = _PILImage.open(path).convert("RGBA").resize(
+                        (size, size), _PILImage.LANCZOS)
+                except Exception:
+                    im = None
+        cache[ck] = im
+        return im
+
+    def _dash_skin(self, c, x, y, w, h, it, v, unit):
+        """贴图工业表盘（MIT：nextion-arc-gauge-png-generator + justgage 底图 + 动态指针/值弧）"""
+        r = self._dash_ratio(it, v)
+        skin = str(it.get("skin") or "hmi")
+        if skin not in ("hmi", "industrial"):
+            skin = "hmi"
+        theme = "深色" if THEME_MODE == "dark" else "浅色"
+        cx, cy = x + w / 2, y + h / 2 + 2
+        rad = max(_dp(46), min(w / 2 - _dp(26), h / 2 - _dp(42)))
+        size = int(round(rad * 2 / 0.80))
+        col = DASH_ACC if r < 0.70 else (WARN if r < 0.90 else ERR)
+        base = self._dash_skin_base(skin, theme, size) if self._dash_oss_ready() else None
+        if base is not None:
+            self._dash_paste_img(c, ("skin_bg", skin, theme, size),
+                                 base, cx - size / 2, cy - size / 2)
+            if skin == "hmi":
+                val_im = _OGG.HmiArcRenderer.value(size, r, col)
+                if val_im is not None:
+                    self._dash_paste_img(c, ("skin_val", skin, size, int(round(r * 200)), col),
+                                         val_im, cx - size / 2, cy - size / 2)
+            else:
+                # 工业刻度表盘：外圈短指针（避开中心读数），底图分区色带常驻
+                ang = math.radians(135 + 270 * r)
+                r0, tip_len = size * 0.18, size * 0.34
+                x0, y0 = cx - size / 2, cy - size / 2
+                c.create_line(x0 + size / 2 + r0 * math.cos(ang),
+                              y0 + size / 2 + r0 * math.sin(ang),
+                              x0 + size / 2 + tip_len * math.cos(ang),
+                              y0 + size / 2 + tip_len * math.sin(ang),
+                              fill=col, width=max(3, int(round(3 * getattr(self, "_dash_zf", 1.0)))))
+                px, py = x0 + size / 2 + tip_len * math.cos(ang), \
+                         y0 + size / 2 + tip_len * math.sin(ang)
+                pr = 3 * getattr(self, "_dash_zf", 1.0)
+                c.create_oval(px - pr, py - pr, px + pr, py + pr,
+                              fill=col, outline="")
+        else:
+            c.create_arc(cx - rad, cy - rad, cx + rad, cy + rad, style="arc",
+                         start=225, extent=-270, outline=DASH_TRACK, width=12)
+            if r > 0.004:
+                c.create_arc(cx - rad, cy - rad, cx + rad, cy + rad, style="arc",
+                             start=225, extent=-270 * r, outline=col, width=12)
+        show = "%s %s" % (self._dash_num(v), unit)
+        c.create_text(cx, cy - _dp(6), text=show, fill=TEXT,
+                      font=("Consolas", self._dash_fit_size(show, rad * 1.5, "Consolas", self._dash_fs(19)), "bold"))
+        c.create_text(cx, cy + _dp(22), text="%d%%" % round(r * 100),
+                      fill=SUBTEXT, font=self._dash_f(TINY))
+        _, _, nm = self._dash_val(it.get("chan"), it.get("idx", -1))
+        c.create_text(x + w / 2, y + h - _dp(14),
+                      text=("数据项 %s" % nm) if nm else "（未绑定数据项）",
+                      fill=SUBTEXT, font=self._dash_f(SMALL))
 
     def _dash_thermo(self, c, x, y, w, h, it, v, unit):
-        """液位柱 / 温度计：底下圆球，管子从下往上灌，旁边读数"""
+        """液位柱 / 温度计（Web 风格）：灰槽 + 主色填充，右边跟读数"""
         r = self._dash_ratio(it, v)
         cx = x + w * 0.36
-        top = y + 44
-        bot = y + h - 56
-        tw = 30
-        br = 15
-        c.create_oval(cx - tw / 2, top - tw / 2, cx + tw / 2, top + tw / 2,
-                      fill=PANEL, outline=BORDER)
-        self._dash_rrect(c, cx - tw / 2, top, cx + tw / 2, bot, tw / 2,
-                         fill=PANEL, outline=BORDER)
-        c.create_oval(cx - br, bot - br, cx + br, bot + br, fill=PANEL, outline=BORDER)
-        col = ACCENT if r < 0.60 else (WARN if r < 0.85 else ERR)
-        if r > 0.004:
-            yv = bot - (bot - top) * r
-            self._dash_rrect(c, cx - tw / 2 + 5, yv, cx + tw / 2 - 5, bot - 2, 4,
-                             fill=col, outline="")
-            c.create_oval(cx - br + 5, bot - br + 5, cx + br - 5, bot + br - 5,
-                          fill=col, outline="")
-        for k in range(5):                       # 右侧刻度
-            t = k / 4.0
-            yy = bot - (bot - top) * t
-            c.create_line(cx + tw / 2 + 4, yy, cx + tw / 2 + (11 if k % 2 == 0 else 7), yy,
-                          fill=SUBTEXT if k % 2 == 0 else "#3a4653")
-        c.create_text(cx + tw / 2 + 15, top, text=self._dash_num(it.get("max")),
-                      anchor="w", fill=SUBTEXT, font=TINY)
-        c.create_text(cx + tw / 2 + 15, bot, text=self._dash_num(it.get("min")),
-                      anchor="w", fill=SUBTEXT, font=TINY)
-        c.create_text(x + w * 0.78, (top + bot) / 2 - 8,
-                      text=self._dash_num(v), fill=TEXT, font=("Consolas", 20, "bold"))
-        c.create_text(x + w * 0.78, (top + bot) / 2 + 16, text=unit, fill=SUBTEXT, font=SMALL)
-        c.create_text(x + w * 0.78, (top + bot) / 2 + 36, text="%d%%" % round(r * 100),
-                      fill=col, font=TINY)
+        top = y + _dp(44)
+        bot = y + h - _dp(56)
+        tw = _dp(34)
+        br = _dp(17)
+        col = DASH_ACC if r < 0.60 else (WARN if r < 0.85 else ERR)
+        # 一根液位柱整块交给 Pillow 画（槽、液面、底部圆球、右侧刻度），边缘才不毛
+        gx0, gy0 = cx - tw / 2 - 4, top - 4
+        gw = int(round(tw + 24))
+        gh = int(round(bot + br + 8 - gy0))
+
+        def paint(d, ss, img):
+            def X(vx):
+                return (vx - gx0) * ss
+            def Y(vy):
+                return (vy - gy0) * ss
+            def rr(a, b, cc, dd, rad_, fill):
+                d.rounded_rectangle([X(a), Y(b), X(cc) - 1, Y(dd) - 1],
+                                    radius=rad_ * ss, fill=fill)
+            br0 = br * ss
+            d.ellipse([X(cx) - br0, Y(bot) - br0, X(cx) + br0 - 1, Y(bot) + br0 - 1],
+                      fill=DASH_TRACK)
+            rr(cx - tw / 2, top, cx + tw / 2, bot, tw / 2, DASH_TRACK)
+            if r > 0.004:                          # 液面
+                yv = bot - (bot - top) * r
+                rr(cx - tw / 2 + 5, yv, cx + tw / 2 - 5, bot - 2, 4, col)
+                bi = (br - 5) * ss
+                d.ellipse([X(cx) - bi, Y(bot) - bi, X(cx) + bi - 1, Y(bot) + bi - 1],
+                          fill=col)
+            for k in range(5):                     # 右侧刻度
+                t = k / 4.0
+                yy = bot - (bot - top) * t
+                d.line([(X(cx + tw / 2 + 6), Y(yy)),
+                        (X(cx + tw / 2 + (14 if k % 2 == 0 else 10)), Y(yy))],
+                       fill=self._dash_mix(SUBTEXT, TEXT, 0.5) if k % 2 == 0
+                       else self._dash_mix(DASH_TRACK, SUBTEXT, 0.75),
+                       width=max(2, int(round(1.7 * ss))))
+
+        if not self._dash_pic(c, ("thermo", int(tw), int(br), int(round(r * 200)), col),
+                              gw, gh, paint, gx0, gy0):
+            self._dash_rrect(c, cx - tw / 2, top, cx + tw / 2, bot, tw / 2,
+                             fill=DASH_TRACK, outline="")
+            c.create_oval(cx - br, bot - br, cx + br, bot + br,
+                          fill=DASH_TRACK, outline="")
+            if r > 0.004:
+                yv = bot - (bot - top) * r
+                self._dash_rrect(c, cx - tw / 2 + 5, yv, cx + tw / 2 - 5, bot - 2, 4,
+                                 fill=col, outline="")
+                c.create_oval(cx - br + 5, bot - br + 5, cx + br - 5, bot + br - 5,
+                              fill=col, outline="")
+            for k in range(5):
+                t = k / 4.0
+                yy = bot - (bot - top) * t
+                c.create_line(cx + tw / 2 + 6, yy,
+                              cx + tw / 2 + (12 if k % 2 == 0 else 8), yy,
+                              fill=SUBTEXT if k % 2 == 0 else DASH_TRACK)
+        c.create_text(cx + tw / 2 + 16, top, text=self._dash_num(it.get("max")),
+                      anchor="w", fill=SUBTEXT, font=self._dash_f(TINY))
+        c.create_text(cx + tw / 2 + 16, bot, text=self._dash_num(it.get("min")),
+                      anchor="w", fill=SUBTEXT, font=self._dash_f(TINY))
+        # 右边读数：按剩下的宽度收字号，220.4 这种长数字也不会顶到卡片外
+        rvx = x + w * 0.74
+        rmax = max(_dp(46), (x + w - _dp(14)) - (cx + tw / 2 + _dp(14)))
+        show = self._dash_num(v)
+        c.create_text(rvx, (top + bot) / 2 - 10, text=show, fill=TEXT,
+                      font=("Consolas",
+                            min(20, self._dash_fit_size(show, rmax, "Consolas", 20)),
+                            "bold"))
+        c.create_text(rvx, (top + bot) / 2 + 14, text=unit, fill=SUBTEXT, font=self._dash_f(SMALL))
+        c.create_text(rvx, (top + bot) / 2 + 34, text="%d%%" % round(r * 100),
+                      fill=SUBTEXT, font=self._dash_f(TINY))
         _, _, nm = self._dash_val(it.get("chan"), it.get("idx", -1))
-        c.create_text(x + w / 2, y + h - 14,
+        c.create_text(x + w / 2, y + h - _dp(14),
                       text=("数据项 %s" % nm) if nm else "（未绑定数据项）",
-                      fill=SUBTEXT, font=TINY)
+                      fill=SUBTEXT, font=self._dash_f(SMALL))
 
     def _dash_num_card(self, c, x, y, w, h, it, v, txt, unit):
+        """数值卡片（Web 风格）：大数字 + 小单位 + 灰色数据项名，字宽自适应不撑出卡片"""
         show = self._dash_num(v) if v is not None else (txt or "—")
-        c.create_text(x + w / 2, y + h / 2 - 6, text=show, fill=TEXT,
-                      font=("Consolas", 26, "bold"))
+        size = min(self._dash_fs(26), self._dash_fit_size(show, w - _dp(30), "Consolas", self._dash_fs(26)))
+        c.create_text(x + w / 2, y + h / 2 - 14, text=show, fill=TEXT,
+                      font=("Consolas", size, "bold"))
         if unit:
-            c.create_text(x + w / 2, y + h / 2 + 28, text=unit, fill=SUBTEXT, font=SMALL)
+            c.create_text(x + w / 2, y + h / 2 + 22, text=unit, fill=SUBTEXT, font=self._dash_f(SMALL))
         _, _, nm = self._dash_val(it.get("chan"), it.get("idx", -1))
-        c.create_text(x + w / 2, y + h - 16, text=nm or "（未绑定数据项）", fill=SUBTEXT, font=TINY)
+        c.create_text(x + w / 2, y + h - _dp(16), text=nm or "（未绑定数据项）", fill=SUBTEXT, font=self._dash_f(SMALL))
 
     def _dash_attitude(self, c, x, y, w, h, it):
         """姿态模型：天地背景固定不动，3D 飞机按横滚 / 俯仰 / 航向转（跟读数严格对应）"""
@@ -9344,9 +10914,9 @@ class App:
         if it.get("pinv"):
             pitch = -pitch
 
-        top = y + 34
-        bot = y + h - 46
-        side = max(64, min(w - 44, bot - top))
+        top = y + _dp(34)
+        bot = y + h - _dp(48)                  # 下面给两行读数留位置（1 格高也不挤出去）
+        side = max(_dp(64), min(w - _dp(24), bot - top))
         cx = x + w / 2
         cy = top + (bot - top) / 2
         b0x, b0y, b1x, b1y = cx - side / 2, cy - side / 2, cx + side / 2, cy + side / 2
@@ -9359,78 +10929,82 @@ class App:
         off = 0.0
         pcx, pcy = cx, cy
 
-        # 一行一行铺天空/地面，天然被方框裁掉，不会画到别的仪表上；
-        # 每行按离地平线的远近插值一次颜色，做出「天顶暗 → 地平线亮 → 地面渐深」的竖向渐变
-        span_up = max(1.0, pcy - b0y)
-        span_dn = max(1.0, b1y - pcy)
-        for yy in range(int(b0y), int(b1y) + 1):
-            if yy < pcy:
-                col = _rgb_hex(_lerp_rgb(DASH_SKY_TOP, DASH_SKY_HOR,
-                                         (yy - b0y) / span_up))
-            else:
-                col = _rgb_hex(_lerp_rgb(DASH_GND_HOR, DASH_GND_BOT,
-                                         (yy - pcy) / span_dn))
-            c.create_line(b0x, yy, b1x, yy, fill=col)
+        # 天地背景：天顶暗 → 地平线亮 → 地面渐深，整块交给 Pillow 画（渐变 + 刻度 + 圆角裁切），
+        # 逐行铺 Canvas 线在高分屏上会一条条看出台阶
+        rad_c = 12.0                      # 天地窗口也做成圆角，跟别的卡片一个观感
+        bw = int(round(b1x - b0x))
+        bh = int(round(b1y - b0y))
 
-        def clip_line(px, py, dx, dy):
-            """把过 (px,py)、方向 (dx,dy) 的直线裁进方框"""
-            t0, t1 = -1e9, 1e9
-            for p, q in ((-dx, px - b0x), (dx, b1x - px), (-dy, py - b0y), (dy, b1y - py)):
-                if abs(p) < 1e-9:
-                    if q < 0:
-                        return None
+        def paint(d, ss, img):
+            W2, H2 = bw * ss, bh * ss
+            mid = (pcy - b0y) * ss
+            up = max(1.0, mid)
+            dn = max(1.0, H2 - mid)
+            for yy in range(H2):
+                if yy < mid:
+                    col = _rgb_hex(_lerp_rgb(DASH_SKY_TOP, DASH_SKY_HOR, yy / up))
                 else:
-                    r = q / p
-                    if p < 0:
-                        t0 = max(t0, r)
-                    else:
-                        t1 = min(t1, r)
-            if t0 > t1:
-                return None
-            return (px + dx * t0, py + dy * t0), (px + dx * t1, py + dy * t1)
+                    col = _rgb_hex(_lerp_rgb(DASH_GND_HOR, DASH_GND_BOT, (yy - mid) / dn))
+                d.line([(0, yy), (W2, yy)], fill=col)
+            for k in (-30, -20, -10, 10, 20, 30):          # 俯仰刻度（每 10° 一条）
+                yy = (pcy + k * (side / 90.0) - b0y) * ss
+                if yy < 0 or yy > H2:
+                    continue
+                frac = 1.0 if k % 20 == 0 else 0.62
+                half = (b1x - b0x) / 2.0 * frac * ss
+                d.line([(W2 / 2.0 - half, yy), (W2 / 2.0 + half, yy)], fill=SUBTEXT,
+                       width=max(1, int(round(ss))))
+            d.line([(0, mid), (W2, mid)], fill=DASH_ACC,          # 地平线
+                   width=max(2, int(round(2 * ss))))
+            mask = _PILImage.new("L", (W2, H2), 0)                # 圆角遮罩：四角裁掉
+            _PILDraw.Draw(mask).rounded_rectangle([0, 0, W2 - 1, H2 - 1],
+                                                  radius=rad_c * ss, fill=255)
+            img.putalpha(mask)
+            _PILDraw.Draw(img).rounded_rectangle([0, 0, W2 - 1, H2 - 1],
+                                                 radius=rad_c * ss, outline=BORDER,
+                                                 width=max(1, int(round(ss))))
 
-        # 俯仰刻度（每 10° 一条）
-        for k in (-30, -20, -10, 10, 20, 30):
-            d = k * (side / 90.0)
-            seg = clip_line(pcx + nx * d, pcy + ny * d, ux, uy)
-            if not seg:
-                continue
-            frac = 1.0 if k % 20 == 0 else 0.62
-            ax = cx + (seg[0][0] - cx) * frac
-            ay = cy + (seg[0][1] - cy) * frac
-            bx = cx + (seg[1][0] - cx) * frac
-            by = cy + (seg[1][1] - cy) * frac
-            c.create_line(ax, ay, bx, by, fill="#6d8093")
-        seg = clip_line(pcx, pcy, ux, uy)
-        if seg:
-            c.create_line(seg[0][0], seg[0][1], seg[1][0], seg[1][1], fill=ACCENT, width=2)
-
-        c.create_rectangle(b0x, b0y, b1x, b1y, outline=BORDER)
+        if not self._dash_pic(c, ("sky", bw, bh), bw, bh, paint, b0x, b0y, ss=3):
+            # 没有 Pillow：退回逐行铺（边缘略硬）
+            span_up = max(1.0, pcy - b0y)
+            span_dn = max(1.0, b1y - pcy)
+            for yy in range(int(b0y), int(b1y) + 1):
+                if yy < pcy:
+                    col = _rgb_hex(_lerp_rgb(DASH_SKY_TOP, DASH_SKY_HOR,
+                                             (yy - b0y) / span_up))
+                else:
+                    col = _rgb_hex(_lerp_rgb(DASH_GND_HOR, DASH_GND_BOT,
+                                             (yy - pcy) / span_dn))
+                c.create_line(b0x, yy, b1x, yy, fill=col)
+            c.create_line(b0x, pcy, b1x, pcy, fill=DASH_ACC, width=2)
+            self._dash_rrect(c, b0x, b0y, b1x, b1y, rad_c, fill="", outline=BORDER)
         # 方位参照：机头朝屏幕里侧 = 正北（N 在上边），向右 = 正东，用来对比航向读数
-        c.create_text(cx, b0y + 13, text="N", fill="#5d6f82", font=TINY)
-        c.create_text(b1x - 13, cy - 14, text="E", fill="#4d5c6d", font=TINY)
-        c.create_text(cx, b1y - 13, text="S", fill="#4d5c6d", font=TINY)
-        c.create_text(b0x + 13, cy - 14, text="W", fill="#4d5c6d", font=TINY)
+        c.create_text(cx, b0y + 13, text="N", fill=SUBTEXT, font=self._dash_f(TINY))
+        c.create_text(b1x - _dp(13), cy - _dp(14), text="E", fill=PAL["muted"], font=self._dash_f(TINY))
+        c.create_text(cx, b1y - 13, text="S", fill=PAL["muted"], font=self._dash_f(TINY))
+        c.create_text(b0x + _dp(13), cy - _dp(14), text="W", fill=PAL["muted"], font=self._dash_f(TINY))
         # 3D 飞机（跟着三轴转）；模型文件缺失时退回老的平面飞机符号
         if not self._dash_air(c, cx, cy, side * 0.352, roll, pitch, head,
                               box=(b0x, b0y, b1x, b1y), q=it.get("q") or "high"):
-            c.create_line(b0x + side * 0.12, cy, cx - 10, cy, fill=WARN, width=2)
-            c.create_line(cx + 10, cy, b1x - side * 0.12, cy, fill=WARN, width=2)
-            c.create_line(cx, cy - 6, cx, cy + 6, fill=WARN, width=2)
-            c.create_oval(cx - 2, cy - 2, cx + 2, cy + 2, fill=WARN, outline="")
+            c.create_line(b0x + side * 0.12, cy, cx - _dp(10), cy, fill=WARN, width=_dp(2))
+            c.create_line(cx + _dp(10), cy, b1x - side * 0.12, cy, fill=WARN, width=_dp(2))
+            c.create_line(cx, cy - _dp(6), cx, cy + _dp(6), fill=WARN, width=_dp(2))
+            c.create_oval(cx - _dp(2), cy - _dp(2), cx + _dp(2), cy + _dp(2), fill=WARN, outline="")
 
-        # 下方读数
-        ty = b1y + 13
+        # 下方读数：卡片只占 1 格，宽 240 上下，用 TINY 才塞得下三轴
+        ty = b1y + 12
         u_r = self._dash_unit(it.get("chan"), it.get("idx", -1)) or "°"
         u_p = self._dash_unit(it.get("chan"), it.get("p2", -1)) or "°"
         u_h = self._dash_unit(it.get("chan"), it.get("p3", -1)) or "°"
-        c.create_text(cx, ty, text="横滚 %s%s   俯仰 %s%s" % (
-            self._dash_num(roll), u_r, self._dash_num(pitch), u_p), fill=TEXT, font=SMALL)
-        if h_v is not None:
-            c.create_text(cx, ty + 15, text="航向 %s%s" % (self._dash_num(head), u_h),
-                          fill=SUBTEXT, font=TINY)
         if r_v is None and p_v is None:
-            c.create_text(cx, cy, text="（还没绑横滚 / 俯仰项）", fill="#ffffff", font=TINY)
+            # 没绑项：提示写在读数那一行，别压在天地窗口上挡飞机
+            c.create_text(cx, ty, text="没绑横滚 / 俯仰项", fill=SUBTEXT, font=self._dash_f(TINY))
+        else:
+            c.create_text(cx, ty, text="横滚 %s%s   俯仰 %s%s" % (
+                self._dash_num(roll), u_r, self._dash_num(pitch), u_p), fill=TEXT, font=self._dash_f(TINY))
+            if h_v is not None:
+                c.create_text(cx, ty + 13, text="航向 %s%s" % (self._dash_num(head), u_h),
+                              fill=SUBTEXT, font=self._dash_f(TINY))
 
     def _dash_air(self, c, cx, cy, half, roll, pitch, head, box=None, q="high"):
         """把低模飞机按三轴转起来画到 Canvas 上：先转姿态，再用固定相机做正交投影。
@@ -9497,12 +11071,15 @@ class App:
             d = nx * lx + ny * ly + nz * lz
             if d < 0.0:
                 d = 0.0
-            # 半球环境光 + 方向光 + 一点高光：朝上的面亮、侧面中等、肚子暗
-            kk = 0.17 + 0.33 * max(0.0, ny) + 0.44 * d
+            # 半球环境光 + 方向光 + 一点高光：朝上的面亮、侧面中等、肚子暗。
+            # 环境项抬高到 0.30，再用 0.78 次幂把阴面提一档：
+            # 彩色涂装的背光面既不会黑成一团丢色相，白色机身也不会灰得发脏
+            kk = (0.30 + 0.26 * max(0.0, ny) + 0.40 * d) ** 0.78
             spc = nx * hx + ny * hy + nz * hz
             if spc > 0.0:
                 kk += 0.20 * (spc ** 28)
-            base = AIR_RGB[min(len(AIR_RGB) - 1, int(AIR_FLAT[k] or 0))]
+            base = (AIR_BASE[k] if AIR_BASE
+                    else AIR_RGB[min(len(AIR_RGB) - 1, int(AIR_FLAT[k] or 0))])
             rgb = (min(255, int(base[0] * kk)), min(255, int(base[1] * kk)),
                    min(255, int(base[2] * kk)))
             pts = []
@@ -9870,6 +11447,10 @@ class App:
             return
         self._dash_wres[self._dash_wkey(it)] = {"pending": True}
         self._dash_draw()
+        try:                                   # 悬浮窗里的按钮跟着换色（0 态 / 1 态）
+            self._dash_float_draw_all()
+        except Exception:
+            pass
         self.mb_send_op(src, {"op": "write", "kind": kind, "slave": slave, "addr": addr,
                               "values": vals, "key": self._dash_wkey(it)})
 
@@ -9908,6 +11489,10 @@ class App:
         if not (0 <= i < len(self.dash_items)):
             self._warn_box("提示", "先点一块仪表选中（或直接右键那块仪表），再点「悬浮选中」")
             return
+        fl = self._dash_float_of(self.dash_items[i])
+        if fl:                                    # 已经弹在外面了：再点一次就收回来
+            self._dash_float_close(fl)
+            return
         self._dash_float_open(i)
 
     def _dash_rclick(self, event):
@@ -9919,7 +11504,7 @@ class App:
             self._dash_float_open(i)
 
     def _dash_float_of(self, it):
-        for f in list(self.dash_floats):
+        for f in list(getattr(self, "dash_floats", None) or []):
             if f["item"] is it:
                 return f
         return None
@@ -9942,6 +11527,7 @@ class App:
         top = tk.Toplevel(self.root)
         top.withdraw()
         self._style_toplevel(top)
+        # 名称只写在系统标题栏里：画布内不再重复一份，也不再自画第二颗关闭 X
         top.title("%s" % (it.get("name") or DASH_KIND_NAME.get(it.get("kind"), "仪表")))
         top.configure(bg=BG)
         kind = it.get("kind")
@@ -9954,18 +11540,22 @@ class App:
             bx, by = 200, 160
         off = (len(self.dash_floats) % 6) * 34
         px, py = bx + off, by + off
-        try:                                  # 别弹到屏幕外头去
+        try:                                  # 别弹到屏幕外头去：四周留边，标题栏和关闭按钮一定露出来
             sw = self.root.winfo_screenwidth()
             sh = self.root.winfo_screenheight()
-            px = max(0, min(px, sw - w0 - 16))
-            py = max(0, min(py, sh - h0 - 52))
+            w0 = max(240, min(w0, sw - 48))
+            h0 = max(200, min(h0, sh - 96))
+            px = max(24, min(px, sw - w0 - 24))
+            py = max(24, min(py, sh - h0 - 72))
         except Exception:
             pass
         top.geometry("%dx%d+%d+%d" % (w0, h0, px, py))
-        top.minsize(240, 200)
+        top.minsize(_dp(240), _dp(200))
         # 不设 transient：主界面缩放 / 最小化都别牵连它
-        cv = tk.Canvas(top, bg=PANEL, highlightthickness=0, bd=0)
-        cv.pack(fill="both", expand=True, padx=8, pady=8)
+        # 无卡片外框：画布直接铺满窗口，底色跟窗口一致，仪表像浮在窗口里；
+        # 窗口内不放标题文字、也不放第二颗关闭按钮，只留表盘和一个淡色通道标签
+        cv = tk.Canvas(top, bg=BG, highlightthickness=0, bd=0)
+        cv.pack(fill="both", expand=True)
         rec = {"item": it, "win": top, "canvas": cv}
         self.dash_floats.append(rec)
         self._dash_draw()                     # 本体那块让出位置
@@ -9973,9 +11563,24 @@ class App:
         cv.bind("<Button-1>", lambda e, r=rec: self._dash_float_click(e, r))
         cv.bind("<Double-1>", lambda e, r=rec: self._dash_float_dbl(r))
         cv.bind("<ButtonRelease-1>", lambda e, r=rec: self._dash_float_release(r))
+        cv.bind("<Button-3>", lambda e, r=rec: self._dash_float_menu(e, r))
+        cv.bind("<Motion>", lambda e, r=rec: self._dash_float_hover(e, r))
         top.protocol("WM_DELETE_WINDOW", lambda r=rec: self._dash_float_close(r))
+        # Esc / Ctrl+W 也能关：标题栏被别的窗口挡住、或者 X 点不到时不至于关不掉
+        top.bind("<Escape>", lambda e, r=rec: self._dash_float_close(r))
+        top.bind("<Control-w>", lambda e, r=rec: self._dash_float_close(r))
+        top.bind("<Control-W>", lambda e, r=rec: self._dash_float_close(r))
         self._top_show(top, focus=False)
+        try:                                  # geometry 真正生效后再画首帧：别先闪一张 200×200 的小表盘
+            top.update_idletasks()
+            top.update()
+        except Exception:
+            pass
         self._dash_float_draw(rec)
+        try:
+            self._dash_tool_state()           # 选中那块弹出来了：工具条那颗按钮变「收回」
+        except Exception:
+            pass
 
     def _dash_float_soon(self, rec):
         """悬浮窗拖边改大小也是连发 Configure，同样攒一下再重画"""
@@ -10018,24 +11623,58 @@ class App:
         w = max(cv.winfo_width(), 60)
         h = max(cv.winfo_height(), 60)
         try:
-            self._dash_tile(cv, 1, 1, it, False, w - 2, h - 2)
+            self._dash_tile(cv, 0, 0, it, False, w, h, room=0, frame=False)
         except Exception:
             pass
         self._dash_edits_gc(cv)
+
+    # ---------- 关闭：只用系统标题栏那颗 X（右键「收回仪表板」/ Esc / Ctrl+W 作备用） ----------
+    # 以前画布右上角还自画了一颗，跟标题栏的 X 叠成两个，看着突兀，现已去掉。
+    def _dash_float_xhit(self, w, h, ex, ey):
+        return False
+
+    def _dash_float_hover(self, event, rec):
+        try:
+            rec.get("canvas").configure(cursor="")
+        except Exception:
+            pass
+
+    def _dash_float_menu(self, event, rec):
+        """悬浮窗右键：收回仪表板（跟点 X 一样）/ 改这块仪表的设置"""
+        cv = rec.get("canvas")
+        try:
+            w = max(cv.winfo_width(), 60)
+            h = max(cv.winfo_height(), 60)
+        except Exception:
+            w, h = 380, 360
+        menu = tk.Menu(cv, tearoff=0)
+        menu.add_command(label="收回仪表板",
+                         command=lambda r=rec: self._dash_float_close(r))
+        menu.add_command(label="设置这块仪表",
+                         command=lambda r=rec: self._dash_float_dbl(r))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        except Exception:
+            pass
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
 
     def _dash_float_draw_all(self):
         for rec in list(self.dash_floats):
             self._dash_float_draw(rec)
 
     def _dash_float_click(self, event, rec):
-        """悬浮窗里的按钮 / 读一次 / 持续读照着能点（画布坐标 → 仪表内坐标，画在 1,1 起）"""
+        """悬浮窗里的按钮 / 读一次 / 持续读照着能点（无外框后画布坐标即仪表内坐标）"""
         cv = rec.get("canvas")
         try:
             w = max(cv.winfo_width(), 60)
             h = max(cv.winfo_height(), 60)
         except Exception:
             return
-        act = self._dash_hot_hit(rec["item"], w - 2, h - 2, event.x - 1, event.y - 1)
+        act = self._dash_hot_hit(rec["item"], w, h, event.x, event.y)
         if act:
             self._dash_cancel_pending()
             it = rec["item"]
@@ -10052,10 +11691,20 @@ class App:
         for i, cur in enumerate(self.dash_items):
             if cur is it:
                 self._dash_sel = i
-                self._dash_dialog(i)
+                self._dash_dialog(i, owner=rec.get("win"))
                 return
 
     def _dash_float_close(self, rec):
+        if rec is None or rec.get("_closed"):
+            return                            # 点 X、Esc、右键收回可能连着来，只关一次
+        rec["_closed"] = True
+        job = rec.get("resize_job")           # 还排着的那次重画一起撤掉，别在窗口没了之后再画
+        if job:
+            try:
+                self.root.after_cancel(job)
+            except Exception:
+                pass
+            rec["resize_job"] = None
         try:
             if rec in self.dash_floats:
                 self.dash_floats.remove(rec)
@@ -10079,6 +11728,10 @@ class App:
             self._dash_draw()                 # 悬浮窗关了，本体把那块还回来
         except Exception:
             pass
+        try:
+            self._dash_tool_state()           # 工具条那颗按钮跟着从「收回」变回「悬浮选中」
+        except Exception:
+            pass
 
     def _dash_float_prune(self):
         """仪表被删 / 被清空时，把对应的悬浮窗一起关掉"""
@@ -10090,14 +11743,23 @@ class App:
         for rec in list(self.dash_floats):
             self._dash_float_close(rec)
 
-    def _dash_dialog(self, index=None):
+    def _dash_dialog(self, index=None, owner=None):
         cur = dict(self.dash_items[index]) if isinstance(index, int) and 0 <= index < len(self.dash_items) else {}
         top = tk.Toplevel(self.root)
         top.withdraw()
         self._style_toplevel(top)
         top.title("修改仪表" if cur else "添加仪表")
         top.configure(bg=BG)
-        top.transient(self.root)
+        # 从悬浮窗双击进来时挂在悬浮窗上：主窗最小化时挂在主窗上，Windows 会把这个
+        # 附属窗一起藏掉，而它又拿着 grab —— 表现就是「软件整个点不动」
+        host = owner if (owner is not None and self._host_xywh(owner)) else self.root
+        if host is self.root and self._host_xywh(self.root) is None:
+            host = None                        # 主窗最小化 / 在屏幕外：干脆不挂，独立弹出来
+        if host is not None:
+            try:
+                top.transient(host)
+            except Exception:
+                pass
         top.resizable(False, False)
 
         kind_var = tk.StringVar(value=DASH_KIND_NAME.get(cur.get("kind", "dial"), "指针表盘"))
@@ -10188,8 +11850,18 @@ class App:
         q_box.pack(side="left", padx=(6, 0))
         att_extra = att_extra + (inv_row,)
 
+        # 贴图工业表盘的开源皮肤选择（与 inv_row 共用第 7 行，互斥显示）
+        skin_row = tk.Frame(body, bg=BG)
+        skin_row.grid(row=7, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        _sk0 = str(cur.get("skin") or "hmi")
+        skin_var = tk.StringVar(value=next((n for c_, n in DASH_SKINS if c_ == _sk0),
+                                           DASH_SKINS[0][1]))
+        tk.Label(skin_row, text="皮肤", bg=BG, fg=SUBTEXT, font=SMALL).pack(side="left")
+        ttk.Combobox(skin_row, textvariable=skin_var, width=20, font=SMALL,
+                     state="readonly", values=[n for _c, n in DASH_SKINS]).pack(side="left", padx=(6, 0))
+
         hint_lbl = tk.Label(body, text="", bg=BG, fg=SUBTEXT, font=TINY,
-                            wraplength=345, justify="left")
+                            wraplength=_dp(345), justify="left")
         hint_lbl.grid(row=8, column=0, columnspan=4, sticky="w", pady=(6, 0))
 
         # ---- 写目标（按钮 / 读写卡片）：这些仪表点一下就会往从站写值 ----
@@ -10266,6 +11938,17 @@ class App:
         ttk.Combobox(brow, textvariable=bmode_var, width=26, font=SMALL, state="readonly",
                      values=[_bn for _bc, _bn in DASH_BTN_MODES]).pack(side="left",
                                                                      padx=(6, 0))
+        # ---- 按钮 1 态 / 0 态各显示什么字（留空就用该方式的默认） ----
+        t1_var = tk.StringVar(value=str(cur.get("t1") or ""))
+        t0_var = tk.StringVar(value=str(cur.get("t0") or ""))
+        trow = tk.Frame(body, bg=BG)
+        trow.grid(row=13, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        tk.Label(trow, text="1 态文字", bg=BG, fg=SUBTEXT, font=SMALL).pack(side="left")
+        ttk.Entry(trow, textvariable=t1_var, width=11, font=SMALL).pack(
+            side="left", padx=(6, 12))
+        tk.Label(trow, text="0 态文字", bg=BG, fg=SUBTEXT, font=SMALL).pack(side="left")
+        ttk.Entry(trow, textvariable=t0_var, width=11, font=SMALL).pack(
+            side="left", padx=(6, 0))
 
 
         def chan_key():
@@ -10344,6 +12027,7 @@ class App:
                          "横滚 / 俯仰 ±90°、航向 0~360°；「取反」= 反号。飞机跟着角度转，背景不动")
                 for wdg in (l4, cb2, l5, cb3) + att_extra:
                     wdg.grid()
+                skin_row.grid_remove()
                 if min_var.get().strip() in ("", "0") and max_var.get().strip() in ("", "100"):
                     min_var.set("-90")
                     max_var.set("90")
@@ -10362,13 +12046,21 @@ class App:
                 elif k == "thermo":
                     hint_lbl.configure(
                         text="液位柱：像温度计一样从下往上灌，适合液位 / 油量 / 温度")
+                elif k == "liquid":
+                    hint_lbl.configure(
+                        text="波浪液位表：圆形波浪持续起伏，适合水箱 / 油箱 / 料位（开源 MIT）")
+                elif k == "minimal":
+                    hint_lbl.configure(
+                        text="极简环形表：270° 细弧 + 中心读数，移植自开源 svg-gauge（MIT）")
+                elif k == "skin":
+                    hint_lbl.configure(
+                        text="贴图工业表盘：GitHub 开源表盘底图（HMI 圆弧 / 分区色带刻度），"
+                             "下方可选皮肤")
                 elif k == "lamp":
                     hint_lbl.configure(
                         text="值 ≥ 亮灯阈值就亮（勾反相则相反）；线圈 0 / 1 用阈值 0.5 即可")
                 elif k == "btn":
-                    hint_lbl.configure(
-                        text="只写线圈：从站 / 地址 / 预设值 就是写入目标，个数 = 一次写几个。"
-                             "方式有点一次写 / 自锁 / 复位；读线圈请在左栏加 01 报文。")
+                    hint_lbl.configure(text="1 态主色、0 态变暗，文字可留空。")
                     for wdg in w_extra:
                         wdg.grid()
                 elif k == "card":
@@ -10380,6 +12072,10 @@ class App:
                         text="比例 =（值 − 最小）/（最大 − 最小）")
                 for wdg in (l4, cb2, l5, cb3) + att_extra:
                     wdg.grid_remove()
+                if k == "skin":
+                    skin_row.grid()
+                else:
+                    skin_row.grid_remove()
                 if min_var.get().strip() == "-90" and max_var.get().strip() == "90":
                     min_var.set("0")
                     max_var.set("100")
@@ -10400,7 +12096,9 @@ class App:
                 w_chan_lbl.pack_forget()          # 上面那个「通道」就是写通道，别出现两个
                 w_chan_box.pack_forget()
                 brow.grid()
-                hint_lbl.grid_configure(row=13)     # 按钮：提示放最底下，别压着写参数
+                trow.grid()
+                cb1.configure(width=12)            # 写类型就俩字，别拉成 30 格宽
+                hint_lbl.grid_configure(row=14)     # 按钮：提示放最底下，别压着写参数
             else:
                 for wdg in (l1, cb1, l3, min_entry, l2, max_entry):
                     wdg.grid()
@@ -10409,7 +12107,21 @@ class App:
                 w_chan_lbl.pack(side="left", before=w_kind_lbl)
                 w_chan_box.pack(side="left", padx=(6, 12), before=w_kind_lbl)
                 brow.grid_remove()
+                trow.grid_remove()
+                cb1.configure(width=30)
                 hint_lbl.grid_configure(row=8)
+            # 类型切换会增删参数行（姿态 / 皮肤 / 按钮 / 写参数）：窗口已固定 geometry
+            # 不会自己长高，这里按实际内容重新贴合高度，别把底部的「确定 / 取消」挤出屏幕
+            if top.winfo_ismapped():
+                try:
+                    top.update_idletasks()
+                    _g = top.geometry().split("+")
+                    _px, _py = int(_g[1]), int(_g[2])
+                    _px, _py, _w, _h = self._clamp_pos(
+                        _px, _py, top.winfo_reqwidth(), top.winfo_reqheight())
+                    top.geometry("%dx%d+%d+%d" % (_w, _h, _px, _py))
+                except Exception:
+                    pass
 
         def chan_pick(*_a):
             fill_items()
@@ -10454,6 +12166,8 @@ class App:
                 nm = names[idx] if 0 <= idx < len(names) else "仪表"
             item = {"kind": kind, "name": nm, "chan": chan, "idx": idx,
                     "min": vmin, "max": vmax}
+            if kind == "skin":
+                item["skin"] = next((c_ for c_, n in DASH_SKINS if n == skin_var.get()), "hmi")
             if kind in DASH_WRITE_KINDS:
                 try:
                     wslave = int(float(wslave_var.get() or 1))
@@ -10494,6 +12208,8 @@ class App:
                         if _bn == bmode_var.get():
                             bm = _bc
                     item["bmode"] = bm
+                    item["t1"] = t1_var.get().strip()      # 1 态 / 0 态自定义文字（可留空）
+                    item["t0"] = t0_var.get().strip()
                     if bm != "single":
                         item["wnum"] = 1          # 自锁 / 复位只写一个线圈
             if kind == "lamp":
@@ -10565,13 +12281,25 @@ class App:
             top.update_idletasks()
             # 窗口还藏着：用「要求尺寸」算居中（winfo_width 这时只有 1）
             tw = max(top.winfo_reqwidth(), 1)
-            px = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - tw) // 2)
-            py = self.root.winfo_rooty() + 120
-            top.geometry("+%d+%d" % (px, py))
+            th = max(top.winfo_reqheight(), 1)
+            hp = self._host_xywh(owner) or self._host_xywh(self.root)
+            sx, sy, sw, sh = self._screen_box()
+            if hp:
+                px = hp[0] + max(0, (hp[2] - tw) // 2)
+                py = hp[1] + 120
+            else:                              # 主窗最小化了：摆屏幕中间，别跟着 -32000 跑
+                px = sx + max(0, (sw - tw) // 2)
+                py = sy + max(60, (sh - th) // 3)
+            px, py, tw, th = self._clamp_pos(px, py, tw, th)
+            top.geometry("%dx%d+%d+%d" % (tw, th, px, py))
         except Exception:
             pass
         self._top_show(top)
-        top.grab_set()
+        try:                                  # 窗在屏幕外就别 grab，否则整个软件点不动
+            if not self._win_offscreen(top):
+                top.grab_set()
+        except Exception:
+            pass
 
     def _dash_tick(self):
         self._dash_job = None
@@ -10841,7 +12569,8 @@ class App:
                                  highlightthickness=1, highlightbackground=BORDER)
         self.tool_btn.pack(side="right", padx=(0, 10))
         self.tool_btn.bind("<Button-1>", lambda e: self._open_toolbox())
-        self.tool_btn.bind("<Enter>", lambda e: self.tool_btn.configure(bg="#26303c"))
+        # 悬停底色跟主题走：浅色主题下别再刷成深色，否则深色字压在深色底上看不见
+        self.tool_btn.bind("<Enter>", lambda e: self.tool_btn.configure(bg=PAL["active"]))
         self.tool_btn.bind("<Leave>", lambda e: self.tool_btn.configure(bg=PANEL2))
         # 进制转换：跟「网络工具」并排，挂在它左边
         self.conv_btn = tk.Label(bar, text=" 进制转换 ", bg=PANEL2, fg=TEXT, font=TINY,
@@ -10849,7 +12578,7 @@ class App:
                                  highlightthickness=1, highlightbackground=BORDER)
         self.conv_btn.pack(side="right", padx=(0, 6))
         self.conv_btn.bind("<Button-1>", lambda e: self._open_conv())
-        self.conv_btn.bind("<Enter>", lambda e: self.conv_btn.configure(bg="#26303c"))
+        self.conv_btn.bind("<Enter>", lambda e: self.conv_btn.configure(bg=PAL["active"]))
         self.conv_btn.bind("<Leave>", lambda e: self.conv_btn.configure(bg=PANEL2))
         self.stat_right.pack(side="right", padx=(0, 14))
 
@@ -11034,18 +12763,18 @@ class App:
         return "+".join(parts) if parts else "未选"
 
     def _edit_ip_modes(self):
-        """「按来源 IP 选择解析方式」：一行一个 IP，点「设置…」写这个 IP 自己的规则/定义"""
+        """「按来源 IP 选择解析方式」：一行一个 IP，点「设置」写这个 IP 自己的规则/定义"""
         top = tk.Toplevel(self.root)
         top.withdraw()
         self._style_toplevel(top)
         top.title("按来源 IP 选择解析方式")
         top.configure(bg=BG)
         top.transient(self.root)
-        top.geometry("820x480")
-        top.minsize(700, 360)
+        top.geometry("%dx%d" % (_dp(820), _dp(480)))
+        top.minsize(_dp(700), _dp(360))
 
-        tk.Label(top, bg=BG, fg=SUBTEXT, font=SMALL, justify="left", wraplength=776,
-                 text="一行一个 IP：点「设置…」写这个 IP 自己的报文规则 / 数据定义，"
+        tk.Label(top, bg=BG, fg=SUBTEXT, font=SMALL, justify="left", wraplength=_dp(776),
+                 text="一行一个 IP：点「设置」写这个 IP 自己的报文规则 / 数据定义，"
                       "并勾选这个 IP 用哪几种解析方式（可多选）。「生效于」决定这条管 UDP "
                       "还是 TCP。* = 其他 IP；没列到的按页面默认规则解析。").pack(
             fill="x", padx=12, pady=(10, 6))
@@ -11091,7 +12820,7 @@ class App:
                     rec["lab"].configure(text=self._prof_summary(newp))
                 self._ip_profile_win(rec["ip"].get().strip(), rec["prof"], ok)
 
-            ttk.Button(fr, text="设置…", width=7, command=open_prof).pack(
+            ttk.Button(fr, text="设置", width=7, command=open_prof).pack(
                 side="left", padx=(0, 10))
             tk.Label(fr, text="生效于", bg=PANEL, fg=SUBTEXT, font=SMALL).pack(
                 side="left", padx=(2, 4))
@@ -11167,29 +12896,37 @@ class App:
     def _build_ipcfg(self, parent):
         """协议配置：原来「按来源 IP 选择解析方式」那个窗，整块搬进左栏卡片。
 
-        一行一个 IP：IP 输入 + 解析方式摘要 + 「设置…」+「生效于」+「删除」；
+        一行一个 IP：IP 输入 + 解析方式摘要 + 「设置」+「生效于」+「删除」；
         改动即时写进 self.ip_modes 并存盘，不用再点保存。
         """
         f = self._section(parent, "协议配置", pady=(0, GAP))
         self.frame_ipcfg = f
         b = f.body
-        _ui_text(b, "每个来源 IP 一套解析方式：点「设置…」勾 NMEA / 规则 / 定义，再填对应的"
-                    "规则与数据定义。「生效于」选这条管 UDP 还是 TCP，* = 其他没列到的 IP。",
+        self.ipcfg_hint = _ui_text(b, "一行一个来源 IP，「设置」配解析方式；* = 其他 IP。",
                  font=TINY, justify="left",
-                 wraplength=max(180, int(getattr(self, "left_w", LEFT_W)) - 2 * PAD - 26)
-                 ).pack(anchor="w", pady=(0, 5))
+                 wraplength=max(180, int(getattr(self, "left_w", LEFT_W)) - 2 * PAD - 26))
+        self.ipcfg_hint.pack(anchor="w", pady=(0, 5))
 
         box = tk.Frame(b, bg=PANEL2, highlightthickness=1, highlightbackground=BORDER)
         box.pack(fill="x")
-        cv = tk.Canvas(box, bg=PANEL2, height=98, highlightthickness=0, bd=0)
+        cv = tk.Canvas(box, bg=PANEL2, height=56, highlightthickness=0, bd=0)
         sb = ttk.Scrollbar(box, orient="vertical", command=cv.yview)
         cv.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         cv.pack(side="left", fill="both", expand=True)
         inner = tk.Frame(cv, bg=PANEL2)
         win = cv.create_window((0, 0), window=inner, anchor="nw")
+        self._ipcfg_cv = cv
 
         def sync(_e=None):
+            # 行数变了就跟着改画布高度：空表 / 一行时紧凑，多了再出滚动条（最多 196 px）
+            try:
+                n = max(1, len(self._ipcfg_rows))
+                want = min(196, max(56, n * 36 + 12))
+                if int(cv.cget("height")) != want:
+                    cv.configure(height=want)
+            except Exception:
+                pass
             cv.configure(scrollregion=cv.bbox("all"))
             try:
                 cv.itemconfigure(win, width=cv.winfo_width())
@@ -11210,7 +12947,7 @@ class App:
             # 一行排完：IP 框（短）→ 设置… → 生效于 下拉 → 右侧摘要 + 删除
             ent = ttk.Entry(fr, textvariable=iv, font=MONO, width=IP_COLS)
             ent.pack(side="left")
-            ttk.Button(fr, text="设置…", width=6,
+            ttk.Button(fr, text="设置", width=6,
                        command=lambda: open_prof()).pack(side="left", padx=(5, 0))
             tk.Label(fr, text="生效于", bg=PANEL2, fg=SUBTEXT, font=TINY).pack(
                 side="left", padx=(6, 3))
@@ -11382,10 +13119,10 @@ class App:
         top.title(title or ("IP 解析设置 · %s" % (ip or "新 IP")))
         top.configure(bg=BG)
         top.transient(self.root)
-        top.geometry("620x830")
-        top.minsize(560, 240)
+        top.geometry("%dx%d" % (_dp(620), _dp(830)))
+        top.minsize(_dp(560), _dp(240))
 
-        tk.Label(top, bg=BG, fg=SUBTEXT, font=SMALL, justify="left", wraplength=556,
+        tk.Label(top, bg=BG, fg=SUBTEXT, font=SMALL, justify="left", wraplength=_dp(556),
                  text="%s用哪几种解析方式（点下面表格里的行开 / 关，可多选）：%s。"
                       "勾上哪种，下面就显示它对应的设置；这些设置只对%s生效。"
                       % (what, " / ".join(f for _k, f, _s, _r, _d in kinds), what)).pack(
@@ -11759,10 +13496,8 @@ class App:
         f = self._section(parent, "端口配置", pady=(0, GAP))
         self.frame_port = f
         b = f.body
-        _ui_text(b, "一行一个 Serial Port：「端口设置」选解析方式 → 「打开」开始收，可同时开多个口。",
-                 font=TINY, justify="left",
-                 wraplength=max(180, int(getattr(self, "left_w", LEFT_W)) - 2 * PAD - 26)
-                 ).pack(anchor="w", pady=(0, 5))
+        _ui_text(b, "一行一个串口，可同时开多个。",
+                 font=TINY, justify="left").pack(anchor="w", pady=(0, 5))
 
         box = tk.Frame(b, bg=PANEL2, highlightthickness=1, highlightbackground=BORDER)
         box.pack(fill="x")
@@ -12645,9 +14380,9 @@ class App:
         w.title("串口自检 · %s（%s）" % (port, "三菱 FX" if kind == "fx" else "三菱 Q/L"))
         w.configure(bg=BG)
         w.transient(parent or self.root)
-        w.geometry("680x460")
-        w.minsize(560, 340)
-        tk.Label(w, bg=BG, fg=SUBTEXT, font=SMALL, justify="left", wraplength=640,
+        w.geometry("%dx%d" % (_dp(680), _dp(460)))
+        w.minsize(_dp(560), _dp(340))
+        tk.Label(w, bg=BG, fg=SUBTEXT, font=SMALL, justify="left", wraplength=_dp(640),
                  text=("先点「读一次」：这里会显示发出去的字节和 PLC 回来的字节。\n"
                        "  什么都收不到 → 串口参数 / 接线 / PLC 侧通信格式对不上，点「自动试参数」\n"
                        "  回 15（NAK）→ 参数是对的，但 PLC 不认这帧（地址 / 字节数）\n"
@@ -12822,8 +14557,8 @@ class App:
         top.title("端口配置 · %s" % port_name)
         top.configure(bg=BG)
         top.transient(self.root)
-        top.geometry("700x470")
-        top.minsize(600, 320)
+        top.geometry("%dx%d" % (_dp(700), _dp(470)))
+        top.minsize(_dp(600), _dp(320))
         # 底栏先占住底部：屏幕矮 / 内容多的时候，「保存 / 取消」也不会被挤出窗口
         bar = tk.Frame(top, bg=BG)
         bar.pack(side="bottom", fill="x", padx=12, pady=(4, 10))
@@ -12921,7 +14656,7 @@ class App:
         grp_std = self._ui_group(cbody, "报文表（请求报文，MODBUS RTU / ASCII 共用）")
         sf = tk.Frame(cbody, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
         _ui_text(sf, "如 01 03 00 00 00 04（从站 功能码 起始 数量）；勾「启用」的才发。",
-                 font=TINY, justify="left", wraplength=600).pack(
+                 font=TINY, justify="left", wraplength=_dp(600)).pack(
             anchor="w", padx=8, pady=(6, 4))
         st_tree = ttk.Treeview(sf, columns=("on", "frame", "cnt", "poll"), show="headings",
                                height=5, selectmode="browse", style="MB.Treeview")
@@ -12930,7 +14665,7 @@ class App:
             st_tree.heading(c, text=t, anchor=a)
             st_tree.column(c, width=w, anchor=a, stretch=(c == "frame"))
         st_tree.pack(fill="x", padx=8, pady=(0, 4))
-        st_tree.tag_configure("odd", background="#1a2129")
+        st_tree.tag_configure("odd", background=ZEBRA)
 
         # ---- MODBUS ASCII 参数（只在 ASCII 的配置窗里出现）----
         grp_asc = self._ui_group(cbody, "MODBUS ASCII 参数")
@@ -12945,7 +14680,7 @@ class App:
         _ui_text(ar1, "ms（从发完请求算起，超过就当没回包）", font=TINY).pack(side="left")
         _ui_text(af, "帧格式：冒号开头 + 十六进制 + LRC + 回车换行；LRC 自动补、回包自动校验。"
                      "报文表跟 MODBUS RTU 共用一张。",
-                 font=TINY, justify="left", wraplength=640).pack(
+                 font=TINY, justify="left", wraplength=_dp(640)).pack(
             anchor="w", padx=8, pady=(0, 6))
 
         def refresh_items(select=None):
@@ -13409,7 +15144,7 @@ class App:
             if kind == "fx":
                 # FX 编程口帧里没有站号 / 网络号，只有地址表；串口参数一律用「端口参数」里那份
                 _ui_text(r1, "编程口不用站号；串口参数取上面「端口参数」", font=TINY).pack(side="left")
-                ttk.Button(r1, text="自检…", width=7,
+                ttk.Button(r1, text="自检", width=7,
                            command=lambda: self._sp_mc_diag("fx", rec, mc_pars, top)
                            ).pack(side="left", padx=(6, 6))
                 _ui_text(r1, "（读不到就先自检）", font=TINY).pack(side="left")
@@ -13434,7 +15169,7 @@ class App:
                     ttk.Entry(r1b, textvariable=vs[_k], width=_wd, font=MONO,
                               justify="center").pack(side="left", padx=(3, 2))
                     _ui_text(r1b, _tp, font=TINY).pack(side="left", padx=(0, 10))
-                ttk.Button(r1b, text="自检…", width=7,
+                ttk.Button(r1b, text="自检", width=7,
                            command=lambda: self._sp_mc_diag("ql", rec, mc_pars, top)
                            ).pack(side="left", padx=(0, 6))
                 _ui_text(r1b, "（读不到就先自检）", font=TINY).pack(side="left")
@@ -13443,7 +15178,7 @@ class App:
                           ("软元件：%s（D/R/W 是字，X/Y/M/B/F/S/L 是触点＝开关量；T/C 读当前值用 T/C）。\n"
                            % " / ".join(self.MC_DEVS.get(kind, ())))) +
                           "勾「启用」的行按周期主动发请求；地址表空着就只被动解析收到的帧。",
-                     font=TINY, justify="left", wraplength=620).pack(
+                     font=TINY, justify="left", wraplength=_dp(620)).pack(
                 anchor="w", padx=8, pady=(0, 4))
             tree = ttk.Treeview(box,
                                 columns=("on", "name", "dev", "addr", "count", "kind", "poll"),
@@ -13457,7 +15192,7 @@ class App:
                 tree.heading(c, text=t, anchor=a)
                 tree.column(c, width=wd, anchor=a, stretch=(c == "name"))
             tree.pack(fill="x", padx=8, pady=(0, 4))
-            tree.tag_configure("odd", background="#1a2129")
+            tree.tag_configure("odd", background=ZEBRA)
 
             def refresh(select=None):
                 tree.delete(*tree.get_children())
@@ -13744,7 +15479,7 @@ class App:
                 name = dict((x[0], x[1]) for x in self.SP_KINDS).get(k, k)
                 cfg_hint.configure(text="%s 不用填参数，勾上就按它解析收到的帧" % name)
                 return
-            if k not in chosen:                  # 点「配置…」时它还没勾上，顺手勾上
+            if k not in chosen:                  # 点「配置」时它还没勾上，顺手勾上
                 toggle_key(k, ask_cfg=False)
             cfg_hint.configure(text=HINT_DEF)
             show_cfg(k)
@@ -13816,7 +15551,7 @@ class App:
                 pass
             top.destroy()
 
-        # 这里不再放「配置…」按钮：勾一行 / 点名字就直接开它的配置窗
+        # 这里不再放「配置」按钮：勾一行 / 点名字就直接开它的配置窗
         ttk.Button(bar, text="保存", width=8, style="Accent.TButton",
                    command=save).pack(side="right")
         ttk.Button(bar, text="取消", width=8,
@@ -14397,7 +16132,8 @@ class App:
     def _after_tcps_change(self):
         if not self._alive(self.tcps_thread):
             return
-        n = len(self.tcps_clients)
+        with self._tcps_lock:
+            n = len(self.tcps_clients)
         self.stat_left.configure(
             text="TCP 服务端（报文解析）%s:%s · %d 个客户端%s"
                  % (self.tcps_bind_var.get() or "0.0.0.0", self.tcps_port_var.get(), n,
@@ -15559,7 +17295,7 @@ class App:
         else:
             tk.Label(r1, text="NodeId", bg=PANEL, fg=SUBTEXT, font=SMALL).pack(side="left")
             ttk.Entry(r1, textvariable=nidv, font=MONO, width=42).pack(side="left", padx=(3, 10))
-            ttk.Button(r1, text="浏览…", width=7,
+            ttk.Button(r1, text="浏览", width=7,
                        command=lambda: self._ua_browse_win(w, dev, par, nidv)).pack(side="left")
 
         r2 = tk.Frame(box, bg=PANEL)
@@ -15578,7 +17314,7 @@ class App:
                   justify="center").pack(side="left", padx=(3, 2))
         _ui_text(r2, "ms", font=TINY).pack(side="left")
 
-        pv_lbl = _ui_text(box, "", font=TINY, justify="left", wraplength=580)
+        pv_lbl = _ui_text(box, "", font=TINY, justify="left", wraplength=_dp(580))
         pv_lbl.pack(anchor="w", padx=8, pady=(0, 8))
 
         def fit():
@@ -15643,7 +17379,7 @@ class App:
 
         br = tk.Frame(w, bg=BG)
         br.pack(fill="x", padx=12, pady=(0, 8))
-        tip = tk.Label(w, text="", bg=BG, fg=ERR, font=TINY, justify="left", wraplength=560)
+        tip = tk.Label(w, text="", bg=BG, fg=ERR, font=TINY, justify="left", wraplength=_dp(560))
         tip.pack(fill="x", padx=14)
 
         def ok():
@@ -15749,7 +17485,7 @@ class App:
     def _build_ind_card(self, ch="ind"):
         """左栏「PLC协议 / OPC UA · 按 IP 配置」：跟 UDP 的「协议配置」一个样式
 
-        一行一台设备：IP 框 + 端口框 + 「设置…」+ 摘要 + 「删除」；
+        一行一台设备：IP 框 + 端口框 + 「设置」+ 摘要 + 「删除」；
         改动即时写进这一路的设备表（ind_devs / ua_devs）并存盘，不用再点保存。
         """
         cards = getattr(self, "_plc_cards", None)
@@ -15770,11 +17506,9 @@ class App:
         else:
             self.frame_ind = f
         b = f.body
-        _say = _ui_text(b, ("每行一个 OPC UA 服务端：填IP、端口，「设置…」填端点 / 账号，"
-                            "再「添加」NodeId，点「开始轮询」读。"
+        _say = _ui_text(b, ("一行一个服务端：IP、端口，「设置」配端点 / 账号。"
                             if ua else
-                            "每行一台设备：填IP、端口，「设置…」选协议。\n"
-                            "再填地址表，点「开始轮询」读。"),
+                            "一行一台设备：IP、端口，「设置」配协议。"),
                         font=TINY, justify="left",
                         wraplength=max(180, int(getattr(self, "left_w", LEFT_W)) - 2 * PAD - 26))
         _say.pack(anchor="w", pady=(0, 5))
@@ -15835,13 +17569,13 @@ class App:
             tk.Label(fr, text=":", bg=PANEL2, fg=SUBTEXT, font=TINY).grid(
                 row=0, column=1, padx=(3, 3))
             ttk.Entry(fr, textvariable=pv, font=MONO, width=5).grid(row=0, column=2)
-            ttk.Button(fr, text="设置…", width=5,
+            ttk.Button(fr, text="设置", width=5,
                        command=lambda: self._ind_setup_win(rec, ch)).grid(
                 row=0, column=3, padx=(5, 0))
-            ttk.Button(fr, text="设置…", width=5,
+            ttk.Button(fr, text="设置", width=5,
                        command=lambda: self._ind_setup_win(rec, ch)).grid(
                 row=0, column=3, padx=(5, 0))
-            # 删除跟在「设置…」后面（行宽 407、内容只占 284，放得下）
+            # 删除跟在「设置」后面（行宽 407、内容只占 284，放得下）
             tk.Button(fr, text="删除", font=TINY, bg=PANEL2, fg=SUBTEXT, bd=0,
                       activebackground=BORDER, activeforeground=TEXT, padx=4,
                       cursor="hand2",
@@ -15916,8 +17650,8 @@ class App:
             lab.configure(text=("还没有服务端：点「添加一行」填 IP" if ch == "ua"
                                 else "还没有设备：点「添加一行」填 IP"), fg=WARN)
         elif not ready:
-            lab.configure(text=("%d 台，都还没 NodeId：点「设置…」加一条" if ch == "ua"
-                                else "%d 台设备，都还没地址表：点「设置…」填一条") % n, fg=WARN)
+            lab.configure(text=("%d 台，都还没 NodeId：点「设置」加一条" if ch == "ua"
+                                else "%d 台设备，都还没地址表：点「设置」填一条") % n, fg=WARN)
         else:
             lab.configure(text="%d 台设备，%d 台有读取表" % (n, ready), fg=SUBTEXT)
 
@@ -15998,7 +17732,7 @@ class App:
         w.transient(parent)
 
         st = tk.Label(w, text="正在连接 %s …" % url, bg=BG, fg=SUBTEXT, font=TINY,
-                      anchor="w", justify="left", wraplength=640)
+                      anchor="w", justify="left", wraplength=_dp(640))
         st.pack(fill="x", padx=14, pady=(12, 6))
 
         # 底栏先钉住底部，窗口再矮也不会把「取消 / 确定」挤掉
@@ -16156,13 +17890,13 @@ class App:
         top.title(("OPC UA 设置 · %s" if ua else "PLC协议设置 · %s") % (dev["ip"] or "新设备"))
         top.configure(bg=BG)
         top.transient(self.root)
-        top.geometry("720x800")
-        top.minsize(640, 400)
+        top.geometry("%dx%d" % (_dp(720), _dp(800)))
+        top.minsize(_dp(640), _dp(400))
         # 底栏先占住底部：屏幕矮 / 内容多的时候，「保存 / 取消」也不会被挤出窗口
         bar = tk.Frame(top, bg=BG)
         bar.pack(side="bottom", fill="x", padx=12, pady=(4, 10))
 
-        tk.Label(top, bg=BG, fg=SUBTEXT, font=SMALL, justify="left", wraplength=660,
+        tk.Label(top, bg=BG, fg=SUBTEXT, font=SMALL, justify="left", wraplength=_dp(660),
                  text=("填服务端的端点 / 账号，再点「添加」逐个加 NodeId；"
                        "这些设置只对这台服务端生效。" if ua else
                        "这台设备用哪一种解析协议（点下面表格里的行选一种），"
@@ -16219,7 +17953,7 @@ class App:
         _ui_text(cf, ("端点 / 账号 / IP 端口只对这台服务端生效。" if ua else
                       "换协议只换下面这块参数，IP / 端口一直保留。"),
                  font=TINY, justify="left",
-                 wraplength=660).pack(anchor="w", padx=8, pady=(0, 6))
+                 wraplength=_dp(660)).pack(anchor="w", padx=8, pady=(0, 6))
 
         def read_conn():
             """把当前显示的参数收回 dev['params']（切协议 / 保存前都先收一次）"""
@@ -16268,7 +18002,7 @@ class App:
         af = tk.Frame(top, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
         af.pack(fill="both", expand=True, padx=12, pady=(0, 6))
         addr_hint = _ui_text(af, self.IND_ITEM_HINT.get(dev["proto"], ""), font=TINY,
-                             justify="left", wraplength=650)
+                             justify="left", wraplength=_dp(650))
         addr_hint.pack(anchor="w", padx=8, pady=(6, 4))
 
         def _hint_wrap(e, w=addr_hint):
@@ -16306,7 +18040,7 @@ class App:
         tree.configure(yscrollcommand=vsb.set)
         vsb.pack(side="right", fill="y")
         tree.pack(side="left", fill="both", expand=True)
-        tree.tag_configure("odd", background="#1a2129")
+        tree.tag_configure("odd", background=ZEBRA)
 
         def ibank(proto):
             return items_bank.setdefault(proto, [])
@@ -17080,6 +18814,19 @@ class App:
 
     # ==================== 主循环 ====================
     def _pump(self):
+        # 整轮兜底：任何一次刷新异常都不能把 40 ms 的主循环打断（否则整个界面不再更新）
+        try:
+            self._pump_tick()
+        except Exception:
+            pass
+        finally:
+            if not getattr(self, "_closing", False):
+                try:
+                    self._pump_job = self.root.after(40, self._pump)
+                except Exception:
+                    pass
+
+    def _pump_tick(self):
         try:                            # 先处理后台线程托付的界面刷新（TCP 连上 / 断开等）
             for _ in range(20):
                 fn, args = self._ui_q.get_nowait()
@@ -17118,6 +18865,14 @@ class App:
         # 一次 tick 里可能攒了几十帧（只看第一帧的节流开关会漏画），这里统一补齐
         self._stream_draw_pending()
         self._stream_float_sync()
+        # 波浪液位表：只在仪表板页可见时按 ~160 ms 推进相位，后台页不空转
+        if any(it.get("kind") == "liquid" for it in self.dash_items):
+            _t = time.monotonic()
+            if _t >= getattr(self, "_liquid_next", 0.0):
+                self._liquid_next = _t + 0.16
+                if getattr(self, "tab_dash", None) is not None and \
+                        self.notebook.select() == str(self.tab_dash):
+                    self._dash_draw_soon(0)
         now = time.monotonic()
         self._stale_tick(now)
         if now >= self._next_stat_ts:
@@ -17140,7 +18895,6 @@ class App:
             self._refresh_pane_state()
             if self._rec_base():
                 self._refresh_rec_hint()
-        self._pump_job = self.root.after(40, self._pump)
 
     def _stale_after(self, src):
         """这一路多久没报文算「断了」：报文那几页给宽一点，Modbus 按轮询周期算"""
@@ -17262,6 +19016,7 @@ class App:
                 _sel = {mode}          # 页面级（没命中 IP 表）就按传进来的这一种
             if "nmea" in _sel:
                 rows += up.parse_nmea(data)
+                self._gps_clock_from(data)      # 带 UTC 日期+时间就顺手校时
             if "rf" in _sel:
                 rows += up.parse_dcm260(data)
             if not rows:
@@ -17525,8 +19280,8 @@ class App:
         self._style_toplevel(top)
         top.title("%s · 实时曲线" % title)
         top.configure(bg=BG)
-        top.geometry("720x420")
-        top.minsize(460, 260)
+        top.geometry("%dx%d" % (_dp(720), _dp(420)))
+        top.minsize(_dp(460), _dp(260))
 
         hdr = tk.Frame(top, bg=PANEL)
         hdr.pack(side="top", fill="x")
@@ -17991,7 +19746,7 @@ class App:
         wrap.pack(fill="both", expand=True, padx=14, pady=12)
 
         tk.Label(wrap, text="时间区段（可改，如 2026-11-18 10:30:00 或 10:30:00）",
-                 bg=BG, fg=SUBTEXT, font=SMALL, wraplength=380, justify="left").pack(anchor="w")
+                 bg=BG, fg=SUBTEXT, font=SMALL, wraplength=_dp(380), justify="left").pack(anchor="w")
         row = tk.Frame(wrap, bg=BG)
         row.pack(fill="x", pady=(4, 2))
         tk.Label(row, text="从", bg=BG, fg=TEXT, font=SMALL).pack(side="left")
@@ -18272,10 +20027,10 @@ class App:
                             % (os.path.basename(path), len(rows),
                                time.strftime(fmt, time.localtime(first_ts)),
                                time.strftime(fmt, time.localtime(last_ts))),
-                 bg=BG, fg=ACCENT, font=SMALL, wraplength=420,
+                 bg=BG, fg=ACCENT, font=SMALL, wraplength=_dp(420),
                  justify="left").pack(anchor="w")
         tk.Label(wrap, text="时间区段（可改，如 2026-11-18 10:30:00 或 10:30:00）",
-                 bg=BG, fg=SUBTEXT, font=SMALL, wraplength=380, justify="left").pack(anchor="w",
+                 bg=BG, fg=SUBTEXT, font=SMALL, wraplength=_dp(380), justify="left").pack(anchor="w",
                                                                                     pady=(6, 0))
         row = tk.Frame(wrap, bg=BG)
         row.pack(fill="x", pady=(4, 2))
@@ -18684,6 +20439,9 @@ class App:
         self.defs_and_rule.set(bool(cfg.get("defs_and_rule", False)))
         self.ui_ms.set(str(cfg.get("ui_ms", 500)))
         self.hist_max_var.set(str(cfg.get("hist_max", MAX_HISTORY)))
+        self.gps_clock_on = bool(int(cfg.get("gps_clock", 1) or 0))
+        self._gps_state = "idle" if self.gps_clock_on else "off"
+        self._paint_gps_btn()
         if hasattr(self, "stream_fmt"):
             self.stream_fmt.set("ASCII" if str(cfg.get("stream_fmt", "HEX")).upper() == "ASCII"
                                 else "HEX")
@@ -18748,6 +20506,13 @@ class App:
         self.tcpc_auto.set(bool(cfg.get("tcpc_auto", True)))
         self.tcps_bind_var.set(cfg.get("tcps_bind", "0.0.0.0") or "0.0.0.0")
         self.tcps_port_var.set(str(cfg.get("tcps_port", "8000")))
+        # 数据转发：目标 / 方式 / IP / 端口 / 周期 / 勾了哪几项
+        _fwd = cfg.get("forward")
+        _fwd = _fwd if isinstance(_fwd, dict) else {}
+        self.fwd_cfg = dict(FWD_DEF, items=[])
+        self.fwd_cfg.update({k: v for k, v in _fwd.items() if k in FWD_DEF})
+        self.fwd_cfg["items"] = list(_fwd.get("items") or [])
+        self._fwd_state()
         # CAN：转换器 / 波特率 / 发送设置
         self.can_back_var.set(self.CAN_BACK_LABEL.get(
             str(cfg.get("can_back", "virtual")), self.CAN_BACK_LABEL["virtual"]))
@@ -18965,6 +20730,9 @@ class App:
             "ip_modes": [dict(it) for it in getattr(self, "ip_modes", [])],
             "ind_devs": [dict(it) for it in getattr(self, "ind_devs", []) or []],
             "ua_devs": [dict(it) for it in getattr(self, "ua_devs", []) or []],
+            # 只写 FWD_DEF 里那几个键：线程对象 / 统计不落盘
+            "forward": {k: ([dict(x) for x in v] if isinstance(v, list) else v)
+                        for k, v in self._fwd_state().items() if k in FWD_DEF},
         "dash": [dict(x) for x in getattr(self, "dash_items", []) if isinstance(x, dict)],
             "sec_fold": {str(k): bool(v) for k, v in getattr(self, "sec_fold", {}).items()},
             "sec_order": {str(k): list(v) for k, v in getattr(self, "sec_order", {}).items()},
@@ -18973,6 +20741,7 @@ class App:
             "tcp_ip": self.tcp_ip_var.get(),
             "tcp_port": self.tcp_port_var.get(),
             "hist_max": self._hist_max_value(),
+            "gps_clock": 1 if bool(getattr(self, "gps_clock_on", True)) else 0,
             "stream_fmt": self.stream_fmt.get(),
             "rec_enable": self._any_rec_on(),
             "rec_path": self.rec_path_var.get(),
@@ -19083,7 +20852,17 @@ class App:
             self._stop_tcps()
         if getattr(self, "can_backend", None) is not None:
             self._stop_can()
+        for _ch in ("ind", "ua"):        # PLC / OPC UA 的轮询线程也要停，别在关窗后还发请求
+            try:
+                if any(self._alive(t) for t in (self._plc_g(_ch, "th", {}) or {}).values()):
+                    self._ind_stop(_ch)
+            except Exception:
+                pass
         self._rec_close_all()
+        try:
+            self._fwd_stop(save=False)       # 数据转发线程一起收掉，别在退出后还往外发
+        except Exception:
+            pass
         self._save_config()
         self.root.destroy()
 
@@ -19096,4 +20875,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
