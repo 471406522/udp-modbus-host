@@ -169,7 +169,7 @@ _dpi_enable()
 _install_ui_scale()
 
 APP_NAME = "数据接收端"
-APP_VER = "1.1.3"
+APP_VER = "1.1.4"
 
 FONT_FAMILY = "Microsoft YaHei UI"
 UI_FONT = (FONT_FAMILY, 10)

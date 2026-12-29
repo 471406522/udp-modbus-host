@@ -1,6 +1,6 @@
 # 多协议上位机（UDP + Modbus RTU + Modbus TCP + CAN）
 
-**软件名：多协议上位机**（标题栏不挂版本号；当前内部版本 v1.4.15，2026-12-27）｜八个页面：UDP · Modbus TCP 客户端 / 服务端 · Modbus TCP 轮询 · Serial Port（MODBUS RTU / ASCII / NMEA / 罗盘 / 数据定义）· CAN · PLC协议（S7 / 三菱 MC）· OPC UA；另有配套子软件「数据接收端」
+**软件名：多协议上位机**（标题栏不挂版本号；当前内部版本 v1.4.16，2026-12-29）｜八个页面：UDP · Modbus TCP 客户端 / 服务端 · Modbus TCP 轮询 · Serial Port（MODBUS RTU / ASCII / NMEA / 罗盘 / 数据定义）· CAN · PLC协议（S7 / 三菱 MC）· OPC UA；另有配套子软件「数据接收端」
 
 > **发布号 vs 内部号**：GitHub Release 接着 v1.3.0 往后排，最近一次发布 **v1.3.4**；内部每改一处就加一个小号，已经走到 v1.3.38。两套号指的是同一份代码，发布号只在打 tag / 发 Release 时递增。
 
@@ -21,8 +21,8 @@ Windows 下开箱可用的上位机，一个窗口六套通信方式，**顶栏�
 
 ## 打包成 exe（发给别人用，不用装 Python）
 
-已经打好的成品在 `dist\多协议上位机.exe`（单文件，约 31 MB，双击就用，目标机器不需要 Python）。
-配套子软件在 `dist\数据接收端.exe`（单文件，约 20 MB）：收主软件「数据转发」发来的数据，可按名称归位、改显示名、勾选记录到 CSV（见 v1.3.38 / v1.1.0）。
+已经打好的成品在 `dist\多协议上位机.exe`（单文件，约 25 MB，双击就用，目标机器不需要 Python）。
+配套子软件在 `dist\数据接收端.exe`（单文件，约 15 MB）：收主软件「数据转发」发来的数据，可按名称归位、改显示名、勾选记录到 CSV（见 v1.3.38 / v1.1.0）。
 两套界面都是 Web 风格，**点顶栏按钮或按 Ctrl+T 就能在浅色 / 深色之间切换**（见 v1.4.0）。
 
 - **配置跟着 exe 走，统一收在 `config` 文件夹**：打开软件就在 exe 同目录建一个 `config\`，里面放 `udp_config.json`（配置）、`记录\`（CSV 数据）、`运行锁.lock`。软件目录根下保持干净；挪电脑时把 exe 和 `config` 文件夹一起拷过去，参数和历史都在；只拷 exe 也能跑，会用默认值重新建 `config`。老版本把 `udp_config.json` / `记录` 放在根下的，第一次运行新版会自动搬进 `config`，不用手动挪
@@ -399,7 +399,13 @@ python udp_sender.py --mode nmea   # 发 NMEA 文本帧
 python udp_sender.py --mode plain  # 发无帧头的裸数据
 ```
 
-依赖：标准库（socket / tkinter / json）+ **pyserial**（只有真实串口的 Modbus 模式需要，`pip install pyserial`）。不接硬件时勾「模拟从站」，pyserial 也用不上。
+依赖：标准库（socket / tkinter / json）+ **tkwebui**（Web 风格界面主题，MIT）+ **Pillow**（仪表自绘、勾选框、抗锯齿贴图）+ **pyserial**（只有真实串口的 Modbus 模式需要）。一次装齐：
+
+```
+pip install tkwebui pillow pyserial
+```
+
+不接硬件时勾「模拟从站」，pyserial 也用不上；不想装 tkwebui / Pillow 就直接用 `dist\` 里的 exe，打包版已经把依赖都塞进去了。
 
 ## 十、界面说明
 
@@ -1913,6 +1919,18 @@ ASCII 两种（转义版 `TCOE,7,8,9,S⏎`、原文版 `TCOE,7,8,9,S\r\n`）都�
 
 ## 版本记录
 
+### v1.4.16（2026-12-29）exe 瘦身：功能与界面完全不动，体积小两成
+
+打包配置（`.spec`）清理，源码逻辑零改动，界面零改动：
+
+- **asyncua 不再重复打包**：旧配置用 `collect_all('asyncua')`，把整个包的 `.py` 源码又以「数据文件」身份复制了一份（约 15 MB），运行时其实只走 `PYZ` 里的字节码 —— 纯重复，去掉。
+- **去掉 OPC UA 服务器才用的标准地址空间**（`asyncua.server.standard_address_space`，8.9 MB 源码）：它只在「启动 OPC UA 服务器」时被 `internal_server` 延迟导入，本软件只做客户端，永远走不到那行。
+- **Pillow 只留画界面要用的扩展**：去掉 AVIF（`_avif.pyd` 7.5 MB）、WebP、ImageCms 三个用不到的插件（程序只画 PNG / 矢量贴图；ImageCms 仅在 `convert('LAB')` 分支里延迟导入）。
+- 顺带去掉 `.pyi` 类型存根、`sqlite3`、`unittest/pydoc/doctest/lib2to3/idlelib` 这些运行期用不到的组件，字节码编译改 `optimize=1`（去 assert）。
+- 结果：`多协议上位机.exe` 31.0 MB → **24.9 MB（−19.5%）**；`数据接收端.exe` 19.6 MB → **15.1 MB（−22.8%）**。
+- 验证：打包版实跑启动 + 截图（浅色主界面、仪表板指针/圆环、接收端表格均正常）；另用与主软件同一套裁剪配置打了一个探针 exe，对本机 asyncua 服务器实连：连接 / 浏览 / 按 NodeId 读值（42.5）/ 10 条安全策略 / Pillow 绘图 全部通过。
+- 旧的打包配置留在 `_bak_多协议上位机_1.4.15.spec` / `_bak_数据接收端_1.1.3.spec`，要回退直接换回来。
+
 ### v1.4.15（2026-12-27）NMEA 拿到日期+时间就自动校时
 
 - `udp_parser.py` 新增 `nmea_utc(data)`（配 `_nmea_hms` / `_nmea_dmy`）：从一帧里挑出 UTC 时间与日期。时间取第一条认得的 GGA / GNS / GLL / RMC / ZDA；日期取 ZDA（自带年份）优先、其次 RMC 的 ddmmyy（6 位年份 <80 记 20xx）；RMC 定位状态 `V`（无效）整条不认。
@@ -2461,5 +2479,7 @@ ASCII 两种（转义版 `TCOE,7,8,9,S⏎`、原文版 `TCOE,7,8,9,S\r\n`）都�
   - 开窗后先 `update()` 再画首帧，不再先闪一张 200×200 的小表盘。
 
 验证：悬浮窗专项 5/5、仪表板回归 6/6、`dist/多协议上位机.exe` 针对性冒烟（开窗 / 主界面截图 / 退出码 0 / 无 Traceback）均通过；浅色 200% 缩放下的 HMI 圆弧表盘实机图见 `巡检_精修_屏幕悬浮窗.png`。
+
+
 
 

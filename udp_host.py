@@ -38,7 +38,7 @@ from tkinter import ttk, messagebox, filedialog, simpledialog
 import udp_parser as up
 
 APP_NAME = "多协议上位机"      # 软件名：窗口标题、顶栏品牌字都用它（标题上不挂版本号）
-APP_VER = "1.4.15"          # 内部版本号：只用于 README / 发布，界面不显示
+APP_VER = "1.4.16"          # 内部版本号：只用于 README / 发布，界面不显示
 # 默认开窗的客户区大小（物理像素）：开窗量出来就是 2484x1700（含标题栏和边框）。
 # 已声明 DPI 感知后 Tk 坐标就是物理像素，直接用，见 App._def_size()。
 TARGET_W, TARGET_H = 2480, 1636
